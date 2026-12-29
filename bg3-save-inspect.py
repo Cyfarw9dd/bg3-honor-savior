@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""BG3 存档(.lsv)查看器 — 解包 LSPK v18 并显示存档摘要
+用法: bg3-save-inspect.py <存档.lsv> [--extract 目录]
+零依赖: 纯 Python (LZ4 手写解码, zstd 用 3.14+ 标准库)
+"""
+import io
+import json
+import re
+import struct
+import sys
+import tempfile
+from compression import zstd
+from pathlib import Path
+
+
+def lz4_decode(src: bytes, out_size: int) -> bytes:
+    dst = bytearray(); i = 0; n = len(src)
+    while i < n:
+        tok = src[i]; i += 1
+        lit = tok >> 4
+        if lit == 15:
+            while i < n:
+                b = src[i]; i += 1; lit += b
+                if b != 255: break
+        dst += src[i:i+lit]; i += lit
+        if i >= n: break
+        off = src[i] | (src[i+1] << 8); i += 2
+        ml = tok & 0xF
+        if ml == 15:
+            while i < n:
+                b = src[i]; i += 1; ml += b
+                if b != 255: break
+        ml += 4
+        start = len(dst) - off
+        for j in range(ml):
+            dst.append(dst[start+j])
+    if len(dst) != out_size:
+        raise ValueError(f'LZ4 尺寸不符: {len(dst)} != {out_size}')
+    return bytes(dst)
+
+
+def read_package(lsv: Path) -> dict[str, bytes]:
+    data = lsv.read_bytes()
+    if data[:4] != b'LSPK':
+        raise ValueError('不是 LSPK 包')
+    version, = struct.unpack_from('<I', data, 4)
+    if version != 18:
+        raise ValueError(f'不支持的包版本 v{version} (仅测试过 v18)')
+    flist_off, = struct.unpack_from('<Q', data, 8)
+    num, comp = struct.unpack_from('<II', data, flist_off)
+    toc = lz4_decode(data[flist_off+8:flist_off+8+comp], num*272)
+    files = {}
+    dec = zstd.ZstdDecompressor()
+    for k in range(num):
+        o = k*272
+        name = toc[o:o+256].split(b'\x00')[0].decode('ascii', 'replace')
+        off1, off2, part, flags, size_disk, uncomp = struct.unpack_from('<IHBBII', toc, o+256)
+        blob = data[off1:off1+size_disk]
+        method = flags & 0x0F
+        if method == 0x02:   raw = lz4_decode(blob, uncomp)
+        elif method == 0x03:
+            with zstd.ZstdFile(io.BytesIO(blob)) as f:
+                raw = f.read()
+        elif method == 0x01:
+            import zlib; raw = zlib.decompress(blob)
+        elif method == 0x00: raw = blob
+        else: raise ValueError(f'未知压缩方法 0x{method:02x} ({name})')
+        files[name] = raw
+    return files
+
+
+def cjk_strings(data: bytes) -> list[str]:
+    return [m.decode('utf-8') for m in
+            re.findall(rb'(?:[\xe4-\xe9][\x80-\xbf][\x80-\xbf]){2,12}', data)]
+
+
+def main():
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument('lsv', help='.lsv 存档文件路径')
+    ap.add_argument('--extract', metavar='目录', help='把内部文件解到该目录')
+    args = ap.parse_args()
+
+    files = read_package(Path(args.lsv))
+    print(f'{args.lsv} — {len(files)} 个内部文件:')
+    for name, raw in files.items():
+        print(f'  {name:40s} {len(raw):>10} 字节')
+
+    if 'SaveInfo.json' in files:
+        info = json.loads(files['SaveInfo.json'])
+        party = info.get('Active Party', {}).get('Characters', [])
+        print(f"\n规则集: {', '.join(info.get('Difficulty', []))}")
+        print(f'存档名: {info.get('Save Name')}  版本: {info.get('Game Version')}')
+        print(f'地图: {info.get('Current Level')}')
+        print('队伍:')
+        for c in party:
+            cls = c.get('Classes', [{}])[0]
+            sub = cls.get('Sub', '')
+            print(f"  - {c.get('Origin')}  {c.get('Race')}  "
+                  f"Lv{c.get('Level')} {cls.get('Main')}"
+                  f"{'('+sub+')' if sub else ''}")
+
+    meta = files.get('meta.lsf', b'')
+    names = cjk_strings(meta)
+    if names:
+        print(f"\nmeta.lsf 中的中文名(角色名): {'、'.join(names)}")
+
+    if args.extract:
+        out = Path(args.extract); out.mkdir(parents=True, exist_ok=True)
+        for name, raw in files.items():
+            p = out/name; p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(raw)
+        print(f'\n已解包到 {out}')
+
+
+if __name__ == '__main__':
+    main()
