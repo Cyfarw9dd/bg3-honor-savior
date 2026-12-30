@@ -186,7 +186,7 @@ _FAULT = {"at": None}  # 测试用: 设成某个检查点名, 走到那里就抛
 def _fault(point: str) -> None:
     if _FAULT["at"] == point:
         _FAULT["at"] = None
-        raise RuntimeError(f"注入故障: {point}")
+        raise _Crash(f"注入故障: {point}")
 
 
 def snapshot(save_dir: Path, reason: str) -> Path | None:
@@ -343,34 +343,50 @@ def cmd_backup(args):
 
 
 def cmd_watch(args):
+    if os.geteuid() == 0:
+        log("拒绝: 不要以 root 运行, 会在游戏存档目录留下 root 文件")
+        return 1
+    cleanup_stale_tmp()
+    for note in recover_journal():  # 上次断电/被杀没做完的恢复, 先复原
+        log(note)
     log(f"守护模式启动: 监控 {SAVES_DIR} (每 {args.interval}s 检查, 保留 {KEEP} 份)")
     last_sig: dict[str, tuple[int, float]] = {}
     existed: set[str] = set()
     while True:
         try:
+            locked = restore_lock_save()  # 正在恢复的那一局: 不报警、不快照
             saves = honour_saves()
             names = {s.name for s in saves}
             for name in existed - names:
+                if name == locked:
+                    continue
                 snaps = snapshots_for(name)
                 latest = snaps[-1].name if snaps else "无"
                 log(f"⚠⚠⚠ 存档 {name} 已消失(团灭删档或手动删除)! "
-                    f"最近备份: {latest} — 用 restore 命令恢复")
+                    f"最近备份: {latest} — 打开「荣誉救星」恢复")
                 label = save_label(name)
                 if not notify(f"{label} 的荣誉存档已消失",
-                             f"最近备份: {latest}。团灭或手动删除都会这样; "
+                              f"最近备份: {latest}。团灭或手动删除都会这样; "
                               f"退出游戏后打开「荣誉救星」即可恢复。"):
                     log("提示: 未安装 notify-send, 无法发系统通知")
-            existed = names
+            # 被锁的那一局若在锁期间消失, 先留在 existed 里: 解锁后还没回来就补报警
+            existed = (names | {locked}) if locked in existed else names
             for s in saves:
                 sig = folder_signature(s)
-                if s.name in last_sig and sig != last_sig[s.name]:
-                    if snapshot(s, "自动") is None:
-                        notify(f"{save_label(s.name)} 的自动备份失败",
-                              f"存档 {s.name} 持续写入超过 30 秒, 本次快照已放弃; "
-                               f"下一轮检测到变化会再试。")
+                if s.name != locked and s.name in last_sig and sig != last_sig[s.name]:
+                    try:
+                        if snapshot(s, "自动") is None:
+                            notify(f"{save_label(s.name)} 的自动备份失败",
+                                   f"存档 {s.name} 本次快照被放弃(持续写入超时或校验不过); "
+                                   f"下一轮检测到变化会再试。")
+                    except Exception as e:  # 单次快照的意外不能拖垮守护
+                        log(f"错误: 自动快照异常: {e}")
+                        notify(f"{save_label(s.name)} 的自动备份出错", f"{e}")
                 last_sig[s.name] = sig
         except FileNotFoundError:
             pass
+        except Exception as e:
+            log(f"错误: 守护循环异常: {e}")
         time.sleep(args.interval)
 
 
@@ -400,15 +416,189 @@ def cmd_list(args):
     return 0
 
 
+class RestoreError(Exception):
+    """恢复流程里可预期的问题; 捕获后自动回滚"""
+
+
+class _Crash(RuntimeError):
+    """测试用: 模拟断电/被杀, 穿过所有 except 只留日志在现场"""
+
+
+def restore_lock_path() -> Path:
+    return BACKUP_ROOT / "_restore.lock"
+
+
+def _pid_alive(pid) -> bool:
+    """进程还在吗: kill(pid, 0) 报 ESRCH 是不在, 报 EPERM 是在但属于别的用户"""
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def write_lock(save_name: str) -> None:
+    write_json(restore_lock_path(), {"save": save_name, "pid": os.getpid(),
+                                    "since": datetime.now().isoformat(timespec="seconds")})
+
+
+def remove_lock() -> None:
+    """摘锁: 只摘自己上的, 或持锁进程已经不在的"""
+    p = restore_lock_path()
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    if d.get("pid") == os.getpid() or not _pid_alive(d.get("pid")):
+        try:
+            p.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def restore_lock_save() -> str | None:
+    """当前恢复锁对应的存档名; 没有锁、或持锁进程已经不在了, 返回 None"""
+    try:
+        d = json.loads(restore_lock_path().read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return d.get("save") if _pid_alive(d.get("pid")) else None
+
+
+def journal_dir() -> Path:
+    return BACKUP_ROOT / "_journal"
+
+
+def staging_dir() -> Path:
+    return BACKUP_ROOT / "_staging"
+
+
+def write_journal(stamp: str, data: dict) -> None:
+    write_json(journal_dir() / f"{stamp}.json", data)
+
+
+def _drop_staging(staging: Path) -> None:
+    """清掉这次恢复的暂存目录; _staging 空了也一并摘掉"""
+    shutil.rmtree(staging.parent, ignore_errors=True)
+    if staging_dir().exists() and not any(staging_dir().iterdir()):
+        staging_dir().rmdir()
+
+
+def load_manifest(snap: Path) -> dict | None:
+    """读快照落地时写的 _manifest.json(只要 files 字典); 没有或损坏返回 None"""
+    try:
+        return json.loads((snap / "_manifest.json").read_text(encoding="utf-8"))["files"]
+    except Exception:
+        return None
+
+
+def rollback_restore(j: dict) -> str:
+    """恢复中途失败后的复原: 让现场回到恢复前的样子. 返回 rolled_back / incomplete
+    全靠内容识别哪个目录是旧现场存档(清单比对), 不靠位置猜"""
+    dest, staging, replaced = Path(j["dest"]), Path(j["staging"]), Path(j["replaced"])
+    live_before = j.get("live_before")
+    try:
+        if live_before is None:  # 恢复前就没有现场存档: 去掉没通过校验的副本, 回到团灭状态(备份还在)
+            if dest.exists():
+                shutil.rmtree(dest)
+            return "rolled_back"
+        if dest.exists() and verify_tree(dest, live_before) is None:
+            return "rolled_back"  # 现场原封未动
+        olds = [p for p in (replaced, staging) if p.exists() and verify_tree(p, live_before) is None]
+        if not olds:
+            return "incomplete"
+        if dest.exists():
+            shutil.rmtree(dest)  # 走到这里 dest 只可能是没通过校验的新副本
+        olds[0].rename(dest)
+        fsync_path(dest.parent, True)
+        if replaced.parent.exists() and not any(replaced.parent.iterdir()):
+            replaced.parent.rmdir()  # 这次恢复没留下被替换的存档, 不留空目录
+        return "rolled_back" if verify_tree(dest, live_before) is None else "incomplete"
+    except Exception as e:
+        log(f"⚠️ 自动复原遇到问题: {e}")
+        return "incomplete"
+
+
+def recover_journal() -> list[str]:
+    """完成或回滚上次没做完的恢复(断电/被杀). 幂等, 守护与 GUI 启动时调用. 返回处理说明
+    判断全靠内容: dest 是新副本/旧现场, staging 是新副本/旧现场, replaced 是旧现场, 逐一比对清单"""
+    notes = []
+    d = journal_dir()
+    for p in sorted(d.glob("*.json")) if d.is_dir() else []:
+        try:
+            j = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if j.get("phase") in ("done", "rolled_back", "aborted"):
+            continue
+        dest, staging, replaced = Path(j["dest"]), Path(j["staging"]), Path(j["replaced"])
+        manifest, live_before, had_live = j["manifest"], j.get("live_before"), j.get("had_live")
+        outcome = "incomplete"
+        try:
+            dest_is_new = dest.exists() and verify_tree(dest, manifest) is None
+            dest_is_old = bool(had_live and live_before is not None and dest.exists()
+                               and verify_tree(dest, live_before) is None)
+            staging_is_new = staging.exists() and verify_tree(staging, manifest) is None
+            staging_is_old = bool(had_live and live_before is not None and staging.exists()
+                                  and verify_tree(staging, live_before) is None)
+            replaced_is_old = bool(had_live and replaced.exists() and
+                                   (live_before is None or verify_tree(replaced, live_before) is None))
+            if dest_is_new:  # 新副本已就位; 交换后旧现场还躺在 staging 的话归档到 _replaced
+                if had_live and not replaced.exists() and staging_is_old:
+                    replaced.parent.mkdir(parents=True, exist_ok=True)
+                    staging.rename(replaced)
+                outcome = "done"
+            elif dest_is_old:  # 还没动现场就中断
+                outcome = "aborted"
+            elif staging_is_new:  # 新副本在暂存, 现场已空或是坏副本: 放进去(旧档已在 _replaced)
+                if dest.exists():
+                    shutil.rmtree(dest)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                staging.rename(dest)
+                fsync_path(dest.parent, True)
+                outcome = "done"
+            elif had_live and (replaced_is_old or staging_is_old):  # 新副本没了/坏了, 旧档在手: 回滚
+                if dest.exists():
+                    shutil.rmtree(dest)
+                (replaced if replaced_is_old else staging).rename(dest)
+                fsync_path(dest.parent, True)
+                outcome = "rolled_back"
+            elif j.get("phase") == "copying" or not had_live:
+                outcome = "aborted"
+        except Exception as e:
+            notes.append(f"恢复日志 {p.stem} 处理出错: {e}")
+        j["phase"] = outcome
+        j["recovered"] = datetime.now().isoformat(timespec="seconds")
+        write_journal(p.stem, j)
+        _drop_staging(staging)
+        label = save_label(j["save"])
+        notes.append({
+            "done": f"{label}: 上次未完成的恢复已自动完成",
+            "rolled_back": f"{label}: 上次未完成的恢复已自动回滚到恢复前的存档",
+            "aborted": f"{label}: 上次恢复在动现场存档之前中断, 已清理暂存",
+        }.get(outcome, f"{label}: 上次恢复中断且无法自动复原, 请检查 {dest}"))
+        if outcome == "incomplete":
+            notify(f"{label} 的恢复需要人工处理", f"自动复原失败, 现场存档目录: {dest}; 旧存档可能在 {replaced}")
+    remove_lock()  # 到这里不可能有活着的恢复(持锁进程不在才会摘)
+    return notes
+
+
 def cmd_restore(args):
+    if os.geteuid() == 0:
+        log("拒绝: 不要以 root 运行, 会在游戏存档目录留下 root 文件")
+        return 1
     saves = honour_saves()
-    chosen = getattr(args, "save", None)
-    if chosen:
+    chosen_name = getattr(args, "save", None)
+    if chosen_name:
         # GUI 把所选备份所属的存档名显式传进来; 指定了就写回它, 现场有没有这个存档都一样
-        if chosen.startswith("_"):
-            log(f"{chosen} 不是存档名(_ 开头的是备份区附属目录)")
+        if chosen_name.startswith("_"):
+            log(f"{chosen_name} 不是存档名(_ 开头的是备份区附属目录)")
             return 1
-        target_name = chosen
+        target_name = chosen_name
     elif len(saves) == 1:
         target_name = saves[0].name
     elif saves:
@@ -439,27 +629,90 @@ def cmd_restore(args):
     chosen = snaps[idx - 1]
     dest = SAVES_DIR / target_name
     if args.dry_run:
-        log(f"[dry-run] 将把 {chosen} 复制回 {dest}")
+        log(f"[dry-run] 将把 {chosen} 复制回 {dest}"
+            + ("(现场存档会先移入 _replaced)" if dest.exists() else "(现场没有这一局的存档, 将重建)"))
         return 0
+    # 预检: 备份本身必须完好, 否则一个字节都不碰现场
+    lsv = chosen / "HonourMode.lsv"
+    problem = lsv_error(lsv) if lsv.exists() else "备份缺少 HonourMode.lsv"
+    recorded = load_manifest(chosen)
+    if problem is None and recorded is not None:
+        problem = verify_tree(chosen, recorded)
+        if problem is not None:
+            problem = f"备份与落地时的清单不符({problem})"
+    if problem is not None:
+        log(f"✋ 备份 {chosen.name} 校验不过({problem}), 没有改动任何文件")
+        return 1
+    manifest = recorded or folder_manifest(chosen)
     if game_running():
-        log("✋ BG3 正在运行! 请先完全退出游戏再恢复, 否则会被游戏覆盖/缓存冲突")
+        log("✋ BG3 正在运行! 请先完全退出游戏再恢复")
         return 1
-    if dest.exists():
-        trash = BACKUP_ROOT / "_replaced" / f"{datetime.now():%Y%m%d-%H%M%S}"
-        trash.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(dest), str(trash / dest.name))
-        log(f"现有存档已移入回收站: {trash}")
-    shutil.copytree(chosen, dest)
-    import hashlib
-    src_hash = hashlib.md5((chosen/'HonourMode.lsv').read_bytes()).hexdigest() if (chosen/'HonourMode.lsv').exists() else None
-    dst_hash = hashlib.md5((dest/'HonourMode.lsv').read_bytes()).hexdigest() if (dest/'HonourMode.lsv').exists() else None
-    if src_hash and src_hash == dst_hash:
-        log(f"✅ 已恢复 {chosen.name} → {dest}")
-        log(f"✅ md5 校验一致: {dst_hash[:12]}…")
-    else:
-        log(f"⚠️ 恢复后校验失败! src={src_hash} dst={dst_hash}, 请勿启动游戏, 联系排查")
+    other = restore_lock_save()
+    if other:
+        log(f"✋ 另一个恢复正在进行(存档 {other}), 请稍后再试")
         return 1
+    for note in recover_journal():
+        log(note)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    staging = staging_dir() / stamp / target_name
+    replaced = BACKUP_ROOT / "_replaced" / stamp / target_name
+    journal = dict(save=target_name, src=str(chosen), dest=str(dest), staging=str(staging),
+                   replaced=str(replaced), had_live=dest.exists(), manifest=manifest,
+                   live_before=None, phase="copying",
+                   started=datetime.now().isoformat(timespec="seconds"))
+    write_lock(target_name)
+    write_journal(stamp, journal)
+    try:
+        staging.parent.mkdir(parents=True)
+        shutil.copytree(chosen, staging, ignore=shutil.ignore_patterns("_*"))
+        fsync_tree(staging)
+        problem = verify_tree(staging, manifest)
+        if problem is not None:
+            raise RestoreError(f"暂存副本与清单不符({problem})")
+        if game_running():
+            raise RestoreError("BG3 刚刚启动了, 放弃恢复")
+        journal["live_before"] = folder_manifest(dest) if dest.exists() else None
+        journal["phase"] = "placing"
+        write_journal(stamp, journal)
+        if dest.exists():
+            replaced.parent.mkdir(parents=True, exist_ok=True)
+            if exchange_dirs(dest, staging):
+                # 零窗口: 这一瞬间起 dest 已是新副本, 旧现场目录到了 staging 路径上
+                _fault("after_exchange")
+                staging.rename(replaced)
+            else:
+                dest.rename(replaced)
+                _fault("after_move")
+                staging.rename(dest)
+            log(f"现有存档已移入回收站: {replaced.parent}")
+        else:
+            staging.rename(dest)
+        _fault("after_place")
+        fsync_path(dest.parent, True)
+        problem = verify_tree(dest, manifest)
+        if problem is not None:
+            raise RestoreError(f"恢复后的存档与清单不符({problem})")
+        journal["phase"] = "done"
+        write_journal(stamp, journal)
+    except _Crash:
+        raise
+    except Exception as e:
+        log(f"✋ 恢复失败: {e}")
+        outcome = "aborted" if journal["phase"] == "copying" else rollback_restore(journal)
+        journal["phase"] = outcome
+        write_journal(stamp, journal)
+        _drop_staging(staging)
+        remove_lock()
+        tail = {"rolled_back": "已回滚到恢复前的存档。", "aborted": "现场存档未改动。"}.get(outcome, "自动复原未成功, 请打开「荣誉救星」检查。")
+        notify(f"{save_label(target_name)} 的恢复失败", f"{e}。{tail}")
+        return 1
+    finally:
+        remove_lock()
+    _drop_staging(staging)
+    log(f"✅ 已恢复 {chosen.name} → {dest}")
+    log(f"✅ 全文件 md5 与清单一致: {manifest.get('HonourMode.lsv', [0, ''])[1][:12]}…")
     log("启动游戏后若存档列表没刷新, 重启一次游戏")
+    prune_replaced()
     return 0
 
 
