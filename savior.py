@@ -24,6 +24,7 @@ import sys
 import time
 import os
 from argparse import Namespace
+from pathlib import Path
 from datetime import datetime
 from importlib import util as importutil
 
@@ -266,6 +267,17 @@ def load_groups():
     return groups, bool(saves)
 
 
+def steam_cloud_syncing(save_name):
+    """Steam 是否在云同步这一局: 用户目录下 BG3(1086940) 的 remotecache.vdf 里有这个存档名就是"""
+    for p in Path.home().glob(".local/share/Steam/userdata/*/1086940/remotecache.vdf"):
+        try:
+            if save_name in p.read_text(encoding="utf-8", errors="ignore"):
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def thumb_pixmap(snap, w, h, dpr=1.0):
     """存档自带 HonourMode.WebP 截图 -> 缩放 QPixmap; 没有则返回 None.
     dpr 为目标屏幕倍率: 位图按 dpr 放大并标记, 高分屏上不糊"""
@@ -315,6 +327,23 @@ def show_failure(parent, title, headline, detail=None):
     box.exec()
 
 
+class _RestoreWorker(QtCore.QThread):
+    """在工作线程里跑核心的恢复(复制十几 MB + 校验要几秒), 主窗口保持响应; 结束时发返回码"""
+    done = QtCore.Signal(int)
+
+    def __init__(self, ns):
+        super().__init__()
+        self._ns = ns
+
+    def run(self):
+        try:
+            rc = int(bk.cmd_restore(self._ns))
+        except Exception as exc:  # 核心没接住的异常: 记为失败, 现场由 _journal 的启动恢复兜底
+            _logs.append(f"恢复线程异常: {exc!r}")
+            rc = 1
+        self.done.emit(rc)
+
+
 class GroupTree(QtWidgets.QTreeWidget):
     """按局分组的备份列表: 组头单击即展开/收起(点在展开箭头上由 QTreeView 自己处理, 这里不重复切换)"""
 
@@ -343,6 +372,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.live_by_name = {}  # 存档名 -> 现场存档信息; 某一局不在里面就是团灭了
         self._expanded = {}  # 用户展开/收起过的局(存档名 -> bool), 没碰过的按默认
         self._rebuilding = False
+        self._busy = False  # 恢复进行中: 不刷新、不关窗、不退出、动作全禁用
+        self._worker = None
+        self._recovery_notes = bk.recover_journal()  # 上次断电/被杀没做完的恢复, 先复原再说
         self._has_save = False
         self._notes = {}
         self._tip_box = None
@@ -570,7 +602,7 @@ class MainWindow(QtWidgets.QMainWindow):
                             or [QtGui.QKeySequence("Ctrl+Q")])
         a_quit.setToolTip(f"退出 ({a_quit.shortcut().toString(QtGui.QKeySequence.SequenceFormat.NativeText)})")
         a_show.triggered.connect(self._show_window)
-        a_quit.triggered.connect(QtWidgets.QApplication.instance().quit)
+        a_quit.triggered.connect(self._quit)
         menu.addAction(a_show)
         menu.addAction(self.act_backup)  # 复用工具栏动作: 同图标/快捷键/禁用状态
         menu.addSeparator()
@@ -586,6 +618,12 @@ class MainWindow(QtWidgets.QMainWindow):
                       QtWidgets.QSystemTrayIcon.ActivationReason.DoubleClick):
             self._show_window()
 
+    def _quit(self):
+        if self._busy:
+            self._notify("恢复正在进行, 完成后再退出")
+            return
+        QtWidgets.QApplication.instance().quit()
+
     def _show_window(self):
         self.show()
         self.raise_()
@@ -594,7 +632,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _auto_refresh(self):
         """显示中且没有模态对话框时刷新; 操作进行中事件循环被阻塞, 定时器不会插进来"""
-        if (self.isVisible() and not self.isMinimized()
+        if (self.isVisible() and not self.isMinimized() and not self._busy
                 and QtWidgets.QApplication.activeModalWidget() is None):
             self.refresh()
 
@@ -613,6 +651,15 @@ class MainWindow(QtWidgets.QMainWindow):
     def showEvent(self, event):
         super().showEvent(event)
         self.refresh()  # 首次 refresh 在显示之前, 显示时才知道真实倍率; 从托盘回来也要拿新数据
+        if self._recovery_notes:  # 启动时复原了上次未竟的恢复, 告知用户
+            notes, self._recovery_notes = self._recovery_notes, []
+            box = QtWidgets.QMessageBox(self)
+            box.setWindowTitle("上次未完成的恢复已处理")
+            box.setIcon(QtWidgets.QMessageBox.Icon.Information)
+            box.setText("\n".join(notes))
+            box.setStandardButtons(QtWidgets.QMessageBox.StandardButton.Ok)
+            box.setModal(False)
+            box.show()
 
     def event(self, e):
         if e.type() == QtCore.QEvent.Type.DevicePixelRatioChange:
@@ -622,6 +669,10 @@ class MainWindow(QtWidgets.QMainWindow):
         return super().event(e)
 
     def closeEvent(self, event):
+        if self._busy:
+            self._notify("恢复正在进行, 完成后再关窗口")
+            event.ignore()
+            return
         self._save_state()  # 关窗收进托盘时不经过 aboutToQuit, 几何要在这里存
         if self.tray is not None and self.tray.isVisible():
             self.hide()
@@ -794,6 +845,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
 
     def _update_actions(self):
+        if self._busy:  # 恢复进行中: 全部动作停用, 避免并发碰备份区
+            for a in (self.act_backup, self.act_restore, self.act_delete, self.act_note, self.act_refresh):
+                a.setEnabled(False)
+            return
         """按当前项启用动作: 备份行可恢复/移到回收站/保存备注; 组头只能立即备份该局; 没有选中项时恢复等禁用"""
         snap, group = self.current_snapshot(), self.current_group()
         run = game_running_cached()
@@ -940,7 +995,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def do_restore(self):
         snap = self.current_snapshot()
-        if snap is None:
+        if snap is None or self._busy:
             return
         name, snap = snap
         if game_running_cached():
@@ -950,40 +1005,40 @@ class MainWindow(QtWidgets.QMainWindow):
         if not idx:
             show_failure(self, "恢复备份", "备份索引异常, 请刷新后重试")
             return
-        # 目标存档名随所选备份显式传给核心, 不再依赖核心按现场/备份区推断(团灭后 _replaced 会混进候选)
         box = QtWidgets.QMessageBox(self)
         box.setIcon(QtWidgets.QMessageBox.Icon.Warning)  # 即将覆盖现场存档
         box.setWindowTitle("恢复备份")
         box.setText(f"恢复备份 {snap.name}？")
-        box.setInformativeText(
-            "当前存档会先移入 _replaced 回收站, 恢复后校验 md5。" if name in self.live_by_name
-            else "现场没有这一局的荣誉存档, 会用这份备份重建存档文件夹, 恢复后校验 md5。")
+        lines = ["当前存档会先原子地换进 _replaced 回收站(任何时刻目录都是完整的), 恢复后逐文件校验, 失败自动回滚。"
+                 if name in self.live_by_name else
+                 "现场没有这一局的荣誉存档, 会用这份备份重建存档文件夹, 恢复后逐文件校验。"]
+        if steam_cloud_syncing(name):
+            lines.append("检测到 Steam 云同步正在同步这局存档: 恢复后若 Steam 弹出冲突对话框, 请选择本地文件。")
+        box.setInformativeText(" ".join(lines))
         if not self._confirm(box, "恢复", "document-revert"):
             return
         _logs.clear()
-        self.statusBar().showMessage("正在恢复(移动+复制+校验)…")
-        error = None
-        rc = 1
+        self._busy = True
+        self._update_actions()
+        self.statusBar().showMessage("正在恢复(复制 + 校验 + 原子替换)…")
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
-        try:
-            rc = bk.cmd_restore(Namespace(id=None, num=idx[0], dry_run=False, save=name))
-        except Exception as exc:
-            error = (f"恢复时出错: {exc}", traceback.format_exc() + "\n".join(_logs))
-        finally:
-            QtWidgets.QApplication.restoreOverrideCursor()
-        if error is not None:
-            show_failure(self, "恢复备份", *error)
-            return
+        self._worker = _RestoreWorker(Namespace(id=None, num=idx[0], dry_run=False, save=name))
+        self._worker.done.connect(self._restore_done)
+        self._worker.start()
+
+    def _restore_done(self, rc):
+        """恢复线程收尾并按结果反馈; 失败时把核心日志摊开给用户看(含回滚结果)"""
+        QtWidgets.QApplication.restoreOverrideCursor()
         self.statusBar().clearMessage()
+        self._busy = False
+        self._worker = None
+        self.refresh()  # 动作启用状态随刷新恢复
         if rc == 0:
-            self.refresh()  # 保留选中行, 被恢复的那行按状态列显示为当前存档
             self._notify("若游戏里的存档列表没有刷新, 重启一次游戏", 10000)
             return
-        if any("⚠" in m for m in _logs):  # 核心的 md5 校验失败
-            show_failure(self, "恢复备份",
-                         "恢复后的存档与备份不一致(md5 校验失败)。请先不要启动游戏, 原存档在备份区的 _replaced 目录。")
-        else:
-            show_failure(self, "恢复备份", "恢复没有完成。" + (_logs[-1] if _logs else ""))
+        show_failure(self, "恢复备份", "恢复没有完成, 请先不要启动游戏。",
+                     "\n".join(_logs[-8:]) or "(没有日志)")
+
 
     def _confirm(self, box, ok_text, ok_icon):
         """给 box 装上 [ok_text][取消] 两个按钮并 exec; 只有确实点了前者才返回 True(默认与 Esc 都是取消)"""
@@ -1049,4 +1104,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
