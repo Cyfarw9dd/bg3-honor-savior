@@ -34,25 +34,35 @@ def main():
     win = savior.MainWindow()
     win.show()
     app.processEvents()
-    rows = len(win.rows)
+    tree = win.tree
+    rows, groups = len(win.rows), tree.topLevelItemCount()
     assert rows > 0, "备份列表为空 — 数据加载失败"
-    assert win.table.rowCount() == rows, "表格行数与数据行数不一致"
-    icons = sum(1 for i in range(rows) if not win.table.item(i, 0).icon().isNull())
-    print(f"rows={rows}  live_char={win.live and win.live['char']!r}  "
-          f"level={win.live and win.live['level']!r}  has_save={win._has_save}  "
-          f"thumbnails={icons}/{rows}")
+    assert sum(tree.topLevelItem(i).childCount() for i in range(groups)) == rows, "树的备份行数与 rows 不一致"
+    icons = sum(1 for i in range(groups) for j in range(tree.topLevelItem(i).childCount())
+                if not tree.topLevelItem(i).child(j).icon(0).isNull())
+    lives = list(win.live_by_name.values())
+    expanded = [tree.topLevelItem(i).isExpanded() for i in range(groups)]
+    assert expanded[0] and all(not e for e in expanded[1:]), f"展开状态应为最新一局展开其余收起: {expanded}"
+    print(f"rows={rows}  groups={groups}  first_group={tree.topLevelItem(0).text(0)!r}  expanded={expanded}  "
+          f"live_char={lives[0]['char'] if lives else None!r}  has_save={win._has_save}  thumbnails={icons}/{rows}")
     tb = win.d_thumb.geometry().bottom()
     ft = win.d_vals["时间"].geometry().top()
     assert tb <= ft + 2, f"详情区图片与表单重叠: thumb.bottom={tb} form.top={ft}"
     print(f"layout: thumb.bottom={tb} form.top={ft} (no overlap)")
     assert win.grab().save(out), f"截图保存失败: {out}"
     print(f"screenshot -> {out} ({os.path.getsize(out)} bytes)")
-    win.table.selectRow(0)
+    first = tree.topLevelItem(0).child(0)
+    tree.setCurrentItem(first)
     app.processEvents()
-    print("detail[0] :", win.d_vals["时间"].text()[:70])
-    win.table.selectRow(rows - 1)
+    print("detail[first]:", win.d_vals["时间"].text()[:40], "|", win.d_vals["状态"].text()[:20], "|", win.d_vals["编号"].text())
+    last_group = tree.topLevelItem(groups - 1)
+    tree.setCurrentItem(last_group.child(last_group.childCount() - 1))
     app.processEvents()
-    print("detail[-1]:", win.d_vals["状态"].text()[:70])
+    print("detail[last]: ", win.d_vals["时间"].text()[:40], "|", win.d_vals["状态"].text()[:20], "|", win.d_vals["编号"].text())
+    tree.setCurrentItem(tree.topLevelItem(0))
+    app.processEvents()
+    print("detail[group]:", win.d_vals["编号"].text(), "|", win.d_vals["状态"].text(), "|", win.d_live.text()[:60])
+    assert not win.act_restore.isEnabled() and not win.act_note.isEnabled(), "选中组头时恢复/备注应禁用"
     print("SMOKE_OK")
 
 

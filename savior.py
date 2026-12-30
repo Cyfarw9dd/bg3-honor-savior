@@ -3,7 +3,7 @@
 
 复用 ~/bin/bg3-honour-backup.py 的全部核心逻辑(单一事实源, 与 CLI/守护/systemd
 共用同一份代码, 改动即时同步); GUI 层只做展示与交互:
-  - 备份列表(带存档自带 HonourMode.WebP 截图缩略图)
+  - 备份列表按局(主控角色名)分组: 组头单击展开/收起, 最新一局默认展开其余收起; 带存档自带 WebP 缩略图, 新的在前
   - 详情面板: 大缩略图 / 角色 / 地点 / md5 一致性 / 每备份备注(_notes.json)
   - 立即备份 / 恢复(含游戏运行拦截与 _replaced 回收站安全确认) / 移到回收站 / 刷新
   - 托盘常驻: 关窗收进托盘, 托盘菜单退出
@@ -204,27 +204,64 @@ def save_notes(save_name, notes):
     p.write_text(json.dumps(notes, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
-def load_rows():
-    """返回 (rows, live, has_save). rows: [(save_name, snap_path)] 按时间升序.
-    存档被团灭删除后仍从备份区列出(可恢复重建) — 修复 TUI 的缺口."""
-    saves = bk.honour_saves()
-    live = None
-    if saves:
-        f = saves[0] / "HonourMode.lsv"
-        if f.exists():
-            md5, (char, level), mtime = analyze(f)
-            live = dict(char=char, level=level, mtime=mtime,
-                        size=f.stat().st_size, md5=md5)
-        names = [s.name for s in saves]
-    else:
-        names = []
-        if bk.BACKUP_ROOT.is_dir():
-            names = sorted(d.name for d in bk.BACKUP_ROOT.iterdir()
-                           if d.is_dir() and not d.name.startswith("_"))
-    rows = []
+def labels_path():
+    return bk.BACKUP_ROOT / "_labels.json"
+
+def load_labels():
+    p = labels_path()
+    if p.exists():
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+def save_labels(labels):
+    """只在内容变化时写盘; 守护发系统通知时读它, 把存档名换成主控角色名"""
+    if labels != load_labels():
+        bk.BACKUP_ROOT.mkdir(parents=True, exist_ok=True)
+        labels_path().write_text(json.dumps(labels, ensure_ascii=False, indent=1), encoding="utf-8")
+
+def group_label(name, char):
+    """组头显示名: 主控角色名; 取不到(英文名等)就用存档名前 8 位"""
+    return char or name[:8]
+
+def load_groups():
+    """返回 (groups, has_save). groups 每项 dict(name, char, live, snaps, total_mb, newest),
+    按最近活动(现场存档写入或最新快照)新的在前, snaps 也新的在前(像游戏内存档列表).
+    现场存档与备份区取并集: 某局团灭后只要还有备份就仍然列出, 可直接恢复重建."""
+    saves = {s.name: s for s in bk.honour_saves()}
+    names = sorted(set(saves) | set(bk.backup_save_names()))
+    groups, labels = [], load_labels()
     for name in names:
-        rows += [(name, p) for p in bk.snapshots_for(name)]
-    return rows, live, bool(saves)
+        live = None
+        if name in saves:
+            f = saves[name] / "HonourMode.lsv"
+            if f.exists():
+                md5, (char, level), mtime = analyze(f)
+                live = dict(char=char, level=level, mtime=mtime,
+                            size=f.stat().st_size, md5=md5)
+        snaps = list(reversed(bk.snapshots_for(name)))  # 新的在前
+        char = live["char"] if live else ""
+        total, newest = 0.0, live["mtime"] if live else 0.0
+        for p in snaps:
+            try:
+                total += snap_total_mb(p)
+            except Exception:
+                pass
+            f = p / "HonourMode.lsv"
+            if f.exists():
+                md5, (c, _level), mtime = analyze(f)  # 文件未变时命中缓存
+                newest = max(newest, mtime)
+                if not char:
+                    char = c
+        groups.append(dict(name=name, char=char, live=live, snaps=snaps,
+                           total_mb=total, newest=newest))
+        if char and labels.get(name) != char:
+            labels[name] = char
+    groups.sort(key=lambda g: g["newest"], reverse=True)
+    save_labels(labels)
+    return groups, bool(saves)
 
 
 def thumb_pixmap(snap, w, h, dpr=1.0):
@@ -286,8 +323,11 @@ class MainWindow(QtWidgets.QMainWindow):
         geo = _settings().value("window/geometry")
         if isinstance(geo, QtCore.QByteArray):
             self.restoreGeometry(geo)  # 回读失败或几何损坏时保持默认尺寸
-        self.rows = []
-        self.live = None
+        self.rows = []  # 备份行 [(存档名, 快照路径)], 按树的显示顺序
+        self.groups = []  # 按局分组, 最近活动的在前
+        self.live_by_name = {}  # 存档名 -> 现场存档信息; 某一局不在里面就是团灭了
+        self._expanded = {}  # 用户展开/收起过的局(存档名 -> bool), 没碰过的按默认
+        self._rebuilding = False
         self._has_save = False
         self._notes = {}
         self._tip_box = None
@@ -351,28 +391,30 @@ class MainWindow(QtWidgets.QMainWindow):
         a_menu.triggered.connect(self._open_menu)
         self.addAction(a_menu)
 
-        # 主体: 表格 + 详情(真列排版, 替代 TUI 式手工对齐文本); 没有备份时显示占位页
+        # 主体: 按局分组的树 + 详情(真列排版); 没有任何备份时显示占位页
         self.split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
         self.stack = QtWidgets.QStackedWidget()
-        self.table = QtWidgets.QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(["时间", "角色", "地点", "大小", "状态", "备注"])
-        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setIconSize(QtCore.QSize(96, 54))
-        self.table.verticalHeader().setVisible(False)
-        hdr = self.table.horizontalHeader()
-        hdr.setStretchLastSection(True)  # 备注列吃掉剩余宽度
+        self.tree = GroupTree()
+        self.tree.setHeaderLabels(["时间", "地点", "大小", "状态", "备注"])
+        self.tree.setRootIsDecorated(True)
+        self.tree.setExpandsOnDoubleClick(False)  # 组头双击不再切换(单击已经切换)
+        self.tree.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tree.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+        self.tree.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tree.setIconSize(QtCore.QSize(96, 54))
+        hdr = self.tree.header()
+        hdr.setSectionResizeMode(COL_NOTE, QtWidgets.QHeaderView.ResizeMode.Stretch)  # 备注列吃掉剩余宽度
         hdr.setSectionsClickable(False)
-        hdr.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)  # 时间列含缩略图
-        hdr.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)  # 大小
-        # 角色/地点/状态保持 Interactive(可拖), 首次有数据时在 refresh() 里按内容定宽
-        self.table.setAlternatingRowColors(True)
-        self.table.setShowGrid(False)
-        self.table.setWordWrap(False)
-        self.table.itemSelectionChanged.connect(self._on_select)
-        self.table.itemDoubleClicked.connect(lambda _item: self.do_restore())
-        self.stack.addWidget(self.table)
+        hdr.setSectionResizeMode(COL_WHEN, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)  # 含缩略图与组名
+        hdr.setSectionResizeMode(COL_SIZE, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        # 地点/状态保持 Interactive(可拖), 首次有数据时在 refresh() 里按内容定宽
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setWordWrap(False)
+        self.tree.currentItemChanged.connect(lambda *_: self._on_select())
+        self.tree.itemDoubleClicked.connect(self._on_double_click)
+        self.tree.itemExpanded.connect(lambda item: self._record_expanded(item, True))
+        self.tree.itemCollapsed.connect(lambda item: self._record_expanded(item, False))
+        self.stack.addWidget(self.tree)
 
         ph = QtWidgets.QWidget()
         pv = QtWidgets.QVBoxLayout(ph)
@@ -574,75 +616,126 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ---------- 数据与展示 ----------
 
-    def refresh(self, select_newest=False):
+    def refresh(self, select_newest=None):
+        """重建树. select_newest: True 选最新一局的最新一份, 存档名 选该局最新一份, None 按身份找回原选中项"""
         self._thumb_dpr = self.devicePixelRatioF()
-        old_i = self.current_row()
-        old_key = self.rows[old_i] if old_i is not None else None  # 刷新前选中的那份
-        self.rows, self.live, self._has_save = load_rows()
-        cur = self.current_row()
-        self._notes_by_name = {}
-        self.table.setRowCount(len(self.rows))
-        live_md5 = self.live["md5"] if self.live else None
-        self._total_mb = 0.0
-        for i, (name, snap) in enumerate(self.rows):
-            f = snap / "HonourMode.lsv"
-            if f.exists():
-                md5, (char, level), mtime = analyze(f)
-                when = fmt_when(mtime)
-            else:
-                md5, (char, level), mtime = None, ("", ""), None
-                when = fmt_stamp(snap.name)
-            try:
-                mb = snap_total_mb(snap)
-            except Exception:
-                mb = 0.0
-            self._total_mb += mb
-            notes = self._notes_by_name.setdefault(name, load_notes(name))
-            is_cur = md5 is not None and md5 == live_md5
-            cells = [QtWidgets.QTableWidgetItem(when),
-                     QtWidgets.QTableWidgetItem(char or "—"),
-                     QtWidgets.QTableWidgetItem(level_zh(level) or "—"),
-                     QtWidgets.QTableWidgetItem(f"{mb:.1f} MB"),
-                     QtWidgets.QTableWidgetItem("当前存档" if is_cur else "—"),
-                     QtWidgets.QTableWidgetItem(notes.get(snap.name, ""))]
-            cells[3].setTextAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
-            pm = thumb_pixmap(snap, 96, 54, self._thumb_dpr)
-            if pm is not None:
-                cells[0].setIcon(QtGui.QIcon(pm))
-            for col, it in enumerate(cells):
+        old_snap, old_group = self.current_snapshot(), self.current_group()  # 刷新前选中项的身份, 不是行号
+        self.groups, self._has_save = load_groups()
+        self.live_by_name = {g["name"]: g["live"] for g in self.groups if g["live"]}
+        tree = self.tree
+        self._rebuilding = True  # 重建期间程序设的展开/收起不记作用户偏好
+        tree.setUpdatesEnabled(False)
+        tree.clear()
+        self.rows, self._total_mb, self._notes_by_name = [], 0.0, {}
+        for g in self.groups:
+            head = QtWidgets.QTreeWidgetItem(tree)
+            head.setText(COL_WHEN, group_label(g["name"], g["char"]))
+            font = head.font(COL_WHEN)
+            font.setBold(True)
+            head.setFont(COL_WHEN, font)
+            head.setToolTip(COL_WHEN, g["name"])
+            head.setText(COL_LEVEL, f"{len(g['snaps'])} 份")
+            head.setText(COL_SIZE, f"{g['total_mb']:.0f} MB")
+            head.setText(COL_STATE, f"现场存档 {fmt_when(g['live']['mtime'])}" if g["live"]
+                         else ("无现场存档, 可恢复重建" if g["snaps"] else "无现场存档, 也无备份"))
+            head.setData(COL_WHEN, QtCore.Qt.ItemDataRole.UserRole, ("group", g["name"]))
+            if g["snaps"]:  # 组头用该局最新一张截图做小图标
+                pm = thumb_pixmap(g["snaps"][0], 40, 22, self._thumb_dpr)
+                if pm is not None:
+                    head.setIcon(COL_WHEN, QtGui.QIcon(pm))
+            self._total_mb += g["total_mb"]
+            live_md5 = g["live"]["md5"] if g["live"] else None
+            notes = self._notes_by_name.setdefault(g["name"], load_notes(g["name"]))
+            for snap in g["snaps"]:
+                it = QtWidgets.QTreeWidgetItem(head)
+                f = snap / "HonourMode.lsv"
+                if f.exists():
+                    md5, (char, level), mtime = analyze(f)
+                    when = fmt_when(mtime)
+                else:
+                    md5, (char, level), mtime = None, ("", ""), None
+                    when = f"{fmt_stamp(snap.name)} (缺少 .lsv)"
+                try:
+                    mb = snap_total_mb(snap)
+                except Exception:
+                    mb = 0.0
+                is_cur = md5 is not None and md5 == live_md5
+                it.setText(COL_WHEN, when)
+                it.setText(COL_LEVEL, level_zh(level) or "—")
+                it.setText(COL_SIZE, f"{mb:.1f} MB")
+                it.setText(COL_STATE, "当前存档" if is_cur else "—")
+                it.setText(COL_NOTE, notes.get(snap.name, ""))
+                it.setTextAlignment(COL_SIZE, QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
+                pm = thumb_pixmap(snap, 96, 54, self._thumb_dpr)
+                if pm is not None:
+                    it.setIcon(COL_WHEN, QtGui.QIcon(pm))
                 if is_cur:
-                    font = it.font()
-                    font.setBold(True)
-                    it.setFont(font)
-                self.table.setItem(i, col, it)
+                    for col in range(5):
+                        font = it.font(col)
+                        font.setBold(True)
+                        it.setFont(col, font)
+                it.setData(COL_WHEN, QtCore.Qt.ItemDataRole.UserRole, ("snap", g["name"], snap))
+                self.rows.append((g["name"], snap))
+            # 用户没碰过的局按默认: 最新的一局展开, 其余收起; 碰过的沿用用户的选择
+            head.setExpanded(self._expanded.get(g["name"], g is self.groups[0]))
         if self.rows and not self._cols_sized:
-            # 首次有数据时按内容定宽一次; 之后不再调用, 用户拖过的列宽不会被覆盖
-            self.table.horizontalHeader().resizeSections(
-                QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+            for col in (COL_LEVEL, COL_STATE):  # 时间/大小列本就按内容自动定宽; 这两列首次按内容定一次, 之后不覆盖用户拖过的列宽
+                tree.resizeColumnToContents(col)
             self._cols_sized = True
-        if len(self.rows) > 0 and (select_newest or cur is None):
-            self.table.selectRow(len(self.rows) - 1 if select_newest else 0)
-        elif cur is not None and cur < len(self.rows):
-            self.table.selectRow(cur)
-        # 同一行重选时表格不发选择信号, 详情要在这里无条件刷新; 备注框只在选中的仍是
-        # 刷新前那一份时才保留(不覆盖正在输入的内容), 行号相同但已换成别的备份时照常重载
-        i = self.current_row()
-        self._on_select(keep_note=(old_key is not None and i is not None
-                                   and self.rows[i] == old_key))
+        target = None
+        if self.rows:
+            newest = self.groups[0]
+            if isinstance(select_newest, str):  # 刚备份的那一局: 选它的最新一份
+                head = self._find_item((select_newest, None))
+                target = head.child(0) if head is not None and head.childCount() else None
+            elif select_newest:
+                target = self._find_item((newest["name"], newest["snaps"][0])) if newest["snaps"] else None
+            if target is None and old_snap is not None:
+                target = self._find_item(old_snap)
+            if target is None and old_group is not None:
+                target = self._find_item((old_group, None))
+            if target is None:  # 刷新前选中的那份已不在(如移到回收站): 回到最新一局的最新一份
+                target = self._find_item((newest["name"], newest["snaps"][0])) if newest["snaps"] else None
+        if target is not None:
+            if target.parent() is not None and not target.parent().isExpanded():
+                target.parent().setExpanded(True)
+                self._expanded[target.parent().data(COL_WHEN, QtCore.Qt.ItemDataRole.UserRole)[1]] = True
+            tree.setCurrentItem(target)
+            tree.scrollToItem(target)
+        self._rebuilding = False
+        tree.setUpdatesEnabled(True)
+        # 同一份重选时不发选择信号, 详情要在这里无条件刷新; 备注框只在选中的仍是刷新前那一份时才保留
+        keep_note = old_snap is not None and self.current_snapshot() == old_snap
+        self._on_select(keep_note=keep_note)
         self._refresh_status()
-        self._update_actions()
         if self._has_save:
             self.ph_text.setText("点击“立即备份”保存当前的荣誉模式存档。")
             self.ph_btn.setText("立即备份")
             self.ph_btn.setIcon(QtGui.QIcon.fromTheme("backup"))
         else:
-            self.ph_text.setText("未找到荣誉模式存档。启动游戏并开始荣誉模式后, 点“刷新”重新检测。")
+            self.ph_text.setText("未找到荣誉模式存档。启动游戏并开始荣誉模式后，点“刷新”重新检测。")
             self.ph_btn.setText("刷新")
             self.ph_btn.setIcon(QtGui.QIcon.fromTheme("view-refresh"))
         self.stack.setCurrentIndex(0 if self.rows else 1)
 
+    def _find_item(self, key):
+        """按身份找树项: (存档名, 快照路径) 找备份行, (存档名, None) 找组头; 找不到返回 None"""
+        name, snap = key
+        for i in range(self.tree.topLevelItemCount()):
+            head = self.tree.topLevelItem(i)
+            if head.data(COL_WHEN, QtCore.Qt.ItemDataRole.UserRole)[1] != name:
+                continue
+            if snap is None:
+                return head
+            for j in range(head.childCount()):
+                it = head.child(j)
+                if it.data(COL_WHEN, QtCore.Qt.ItemDataRole.UserRole)[2] == snap:
+                    return it
+        return None
+
+
     def _refresh_status(self):
-        """状态栏永久部件 + 详情面板的现场存档行; 计数用本次 refresh() 循环里累加的值"""
+        """状态栏永久部件; 计数用本次 refresh() 循环里累加的值"""
         run = game_running_cached()
         daemon = daemon_active()
         self.s_game_i.setPixmap(QtGui.QIcon.fromTheme(
@@ -652,69 +745,122 @@ class MainWindow(QtWidgets.QMainWindow):
             "dialog-ok" if daemon else "dialog-warning").pixmap(QtCore.QSize(16, 16)))
         self.s_daemon_t.setText("守护运行中" if daemon else "守护未运行")
         self.s_daemon.setToolTip("" if daemon else "systemctl --user start bg3-honour-backup")
-        self.s_count.setText(f"备份: {len(self.rows)} 份, 共 {self._total_mb:.0f} MB (上限 {bk.KEEP} 份)")
+        self.s_count.setText(f"备份: {len(self.rows)} 份, 共 {self._total_mb:.0f} MB (上限 {bk.KEEP} 份/局)")
         self.s_save.setVisible(not self._has_save)
         # 没有备份时不再说"可从备份恢复", 与占位页文案一致
         self.s_save_t.setText("未找到游戏存档, 可从备份恢复" if self.rows else "未找到游戏存档")
-        if self.live:
-            lv = self.live
-            self.d_live.setText(
-                f"{lv['char'] or '?'} · {level_zh(lv['level']) or '?'} · "
-                f"{fmt_when(lv['mtime'])} · {lv['size']/1e6:.1f} MB")
-        else:
-            self.d_live.setText("未找到")
 
-    def current_row(self):
-        i = self.table.currentRow()
-        return i if 0 <= i < len(self.rows) else None
+
+    def current_group(self):
+        """当前项所属的局(存档名); 没有选中项返回 None"""
+        it = self.tree.currentItem()
+        while it is not None and it.parent() is not None:
+            it = it.parent()
+        data = it.data(COL_WHEN, QtCore.Qt.ItemDataRole.UserRole) if it is not None else None
+        return data[1] if data else None
+
+    def current_snapshot(self):
+        """当前选中的备份行 (存档名, 快照路径); 选中的是组头或没有选中项返回 None"""
+        it = self.tree.currentItem()
+        data = it.data(COL_WHEN, QtCore.Qt.ItemDataRole.UserRole) if it is not None else None
+        return (data[1], data[2]) if data and data[0] == "snap" else None
+
+    def _record_expanded(self, item, expanded):
+        """记住用户对某一局的展开/收起, 自动刷新重建时沿用"""
+        if self._rebuilding:
+            return
+        data = item.data(COL_WHEN, QtCore.Qt.ItemDataRole.UserRole)
+        if data and data[0] == "group":
+            self._expanded[data[1]] = expanded
+
+    def _on_double_click(self, item, _column):
+        if item.parent() is not None:  # 组头单击已切换展开, 双击不再处理
+            self.do_restore()
+
 
     def _update_actions(self):
-        """按选中行/存档/游戏状态启用动作; 无选中行时恢复、移到回收站、保存备注一并禁用"""
-        has = self.current_row() is not None
+        """按当前项启用动作: 备份行可恢复/移到回收站/保存备注; 组头只能立即备份该局; 没有选中项时恢复等禁用"""
+        snap, group = self.current_snapshot(), self.current_group()
         run = game_running_cached()
-        self.act_backup.setEnabled(self._has_save)
-        self.act_restore.setEnabled(has and not run)
-        self.act_delete.setEnabled(has)
-        self.act_note.setEnabled(has)
-        self.act_restore.setToolTip("游戏运行中, 无法恢复; 请先退出游戏" if (has and run) else self._restore_tip)
+        if snap is not None:
+            self.act_backup.setEnabled(snap[0] in self.live_by_name)
+        elif group is not None:
+            self.act_backup.setEnabled(group in self.live_by_name)
+        else:
+            self.act_backup.setEnabled(self._has_save)
+        self.act_restore.setEnabled(snap is not None and not run)
+        self.act_delete.setEnabled(snap is not None)
+        self.act_note.setEnabled(snap is not None)
+        self.act_restore.setToolTip("游戏运行中, 无法恢复; 请先退出游戏" if (snap is not None and run) else self._restore_tip)
+
 
     def _on_select(self, keep_note=False):
-        i = self.current_row()
-        self._update_actions()  # 无选中行时下面会提前 return, 所以放在开头
-        if i is None:
+        self._update_actions()  # 没有选中项时下面会提前 return, 所以放在开头
+        snap, group = self.current_snapshot(), self.current_group()
+        g = next((x for x in self.groups if x["name"] == group), None)
+        if g is None:
             self.d_thumb.clear()
             self.d_thumb.setText("(无截图)")
             for v in self.d_vals.values():
                 v.setText("—")
+            self.d_live.setText("—")
             self.d_path.setText("")
             self.d_note.setPlainText("")
+            self.d_note.setEnabled(False)
             return
-        name, snap = self.rows[i]
-        pm = thumb_pixmap(snap, 400, 225, self._thumb_dpr)
+        live = g["live"]
+        if live:
+            self.d_live.setText(f"{live['char'] or '?'} · {level_zh(live['level']) or '?'} · "
+                                f"{fmt_when(live['mtime'])} · {live['size']/1e6:.1f} MB")
+        else:
+            self.d_live.setText("未找到这一局的现场存档(团灭或手动删除), 可从下面的备份重建")
+        self.d_note.setEnabled(snap is not None)
+        if snap is None:  # 组头: 该局摘要
+            newest = g["snaps"][0] if g["snaps"] else None
+            pm = thumb_pixmap(newest, 400, 225, self._thumb_dpr) if newest else None
+            if pm is not None:
+                self.d_thumb.setPixmap(pm)
+            else:
+                self.d_thumb.clear()
+                self.d_thumb.setText("(该局没有备份)")
+            f = newest / "HonourMode.lsv" if newest else None
+            self.d_vals["时间"].setText(fmt_when(analyze(f)[2]) if f is not None and f.exists() else "—")
+            self.d_vals["角色"].setText(group_label(g["name"], g["char"]))
+            self.d_vals["地点"].setText((level_zh(live["level"]) or "—") if live else "—")
+            self.d_vals["大小"].setText(f"{g['total_mb']:.0f} MB")
+            self.d_vals["状态"].setText("有现场存档" if live else "无现场存档")
+            self.d_vals["编号"].setText(f"{len(g['snaps'])} 份")
+            self.d_path.setText(str(bk.BACKUP_ROOT / g["name"]))
+            self.d_note.setPlainText("")
+            return
+        name, sp = snap
+        f = sp / "HonourMode.lsv"
+        if f.exists():
+            md5, (char, level), mtime = analyze(f)
+            when = fmt_when(mtime)
+            live_md5 = self.live_by_name.get(name, {}).get("md5")
+            is_cur = bool(live_md5 and md5 == live_md5)
+        else:
+            char, level = "", ""
+            when = f"{fmt_stamp(sp.name)} (缺少 .lsv)"
+            is_cur = False
+        pm = thumb_pixmap(sp, 400, 225, self._thumb_dpr)
         if pm is not None:
             self.d_thumb.setPixmap(pm)
         else:
             self.d_thumb.clear()
             self.d_thumb.setText("(该备份无 WebP 截图)")
-        f = snap / "HonourMode.lsv"
-        is_cur = False
-        if f.exists():
-            md5, (char, level), mtime = analyze(f)
-            when = fmt_when(mtime)
-            is_cur = bool(self.live and md5 == self.live.get("md5"))
-        else:
-            char, level = "", ""
-            when = f"{fmt_stamp(snap.name)} (缺少 .lsv)"
         self.d_vals["时间"].setText(when)
         self.d_vals["角色"].setText(char or "—")
         self.d_vals["地点"].setText(level_zh(level) or "—")
-        self.d_vals["大小"].setText(f"{snap_total_mb(snap):.1f} MB")
+        self.d_vals["大小"].setText(f"{snap_total_mb(sp):.1f} MB")
         self.d_vals["状态"].setText("当前存档内容" if is_cur else "—")
-        self.d_vals["编号"].setText(f"{i+1} / {len(self.rows)}")
-        self.d_path.setText(str(snap))
+        self.d_vals["编号"].setText(f"{g['snaps'].index(sp) + 1} / {len(g['snaps'])}")
+        self.d_path.setText(str(sp))
         if not keep_note:
-            self._notes = load_notes(name)
-            self.d_note.setPlainText(self._notes.get(snap.name, ""))
+            self._notes = self._notes_by_name.get(name) or load_notes(name)
+            self.d_note.setPlainText(self._notes.get(sp.name, ""))
+
 
     def _notify(self, text, msec=5000):
         """临时提示: 状态栏可见时走状态栏消息, 否则弹一个复用的非模态提示框"""
@@ -737,6 +883,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def do_backup(self):
         _logs.clear()
+        scope = self.current_snapshot() or self.current_group()  # 选了备份行/组头只备份那一局, 没选则备份全部
+        scope = scope[0] if isinstance(scope, tuple) else scope
+        if scope is not None and scope not in self.live_by_name:
+            show_failure(self, "立即备份", "这一局没有现场存档(团灭或手动删除), 没有可备份的内容。")
+            return
         if not bk.honour_saves():
             show_failure(self, "立即备份", "没有找到荣誉模式存档, 没有可备份的内容。")
             return
@@ -745,7 +896,7 @@ class MainWindow(QtWidgets.QMainWindow):
         error = None
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
         try:
-            bk.cmd_backup(Namespace())
+            bk.cmd_backup(Namespace(save=scope))
         except Exception as exc:
             error = (f"备份时出错: {exc}", traceback.format_exc() + "\n".join(_logs))
         finally:
@@ -754,7 +905,7 @@ class MainWindow(QtWidgets.QMainWindow):
             show_failure(self, "立即备份", *error)
             return
         self.statusBar().clearMessage()
-        self.refresh(select_newest=True)
+        self.refresh(select_newest=scope or True)
         # cmd_backup 的返回值不可靠(快照超时放弃时仍返回 0), 以快照目录的前后差判断成败
         if {p for _, p in self.rows} - before:
             return  # 新行出现并选中即反馈, 不弹框
@@ -764,23 +915,22 @@ class MainWindow(QtWidgets.QMainWindow):
         if any("跳过" in m for m in _logs):
             self._notify("刚刚已生成过同一秒的备份, 未重复创建")
             return
-        if not bk.honour_saves():
-            show_failure(self, "立即备份", "没有找到荣誉模式存档, 没有可备份的内容。")
-        elif any("持续写入超时" in m for m in _logs):
+        if any("持续写入超时" in m for m in _logs):
             show_failure(self, "立即备份",
                          "没有生成新的备份。存档持续写入超过 30 秒, 等游戏保存结束后再试一次。")
         else:
             show_failure(self, "立即备份",
                          "没有生成新的备份。" + (_logs[-1] if _logs else ""))
 
+
     def do_restore(self):
-        i = self.current_row()
-        if i is None:
+        snap = self.current_snapshot()
+        if snap is None:
             return
+        name, snap = snap
         if game_running_cached():
             self._notify("游戏运行中, 无法恢复; 请先退出游戏")
             return
-        name, snap = self.rows[i]
         idx = [k for k, p in enumerate(bk.snapshots_for(name), 1) if p == snap]
         if not idx:
             show_failure(self, "恢复备份", "备份索引异常, 请刷新后重试")
@@ -791,8 +941,8 @@ class MainWindow(QtWidgets.QMainWindow):
         box.setWindowTitle("恢复备份")
         box.setText(f"恢复备份 {snap.name}？")
         box.setInformativeText(
-            "当前存档会先移入 _replaced 回收站, 恢复后校验 md5。" if self._has_save
-            else "现场没有荣誉模式存档, 会用这份备份重建存档文件夹, 恢复后校验 md5。")
+            "当前存档会先移入 _replaced 回收站, 恢复后校验 md5。" if name in self.live_by_name
+            else "现场没有这一局的荣誉存档, 会用这份备份重建存档文件夹, 恢复后校验 md5。")
         if not self._confirm(box, "恢复", "document-revert"):
             return
         _logs.clear()
@@ -832,10 +982,10 @@ class MainWindow(QtWidgets.QMainWindow):
         return box.clickedButton() is b_ok
 
     def do_delete(self):
-        i = self.current_row()
-        if i is None:
+        snap = self.current_snapshot()
+        if snap is None:
             return
-        name, snap = self.rows[i]
+        name, snap = snap
         box = QtWidgets.QMessageBox(self)
         box.setIcon(QtWidgets.QMessageBox.Icon.Question)
         box.setWindowTitle("移到回收站")
@@ -853,19 +1003,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self.refresh()
 
     def save_note(self):
-        i = self.current_row()
-        if i is None:
+        snap = self.current_snapshot()
+        if snap is None:
             return
-        name, snap = self.rows[i]
+        name, sp = snap
         notes = load_notes(name)
         text = self.d_note.toPlainText().strip()
         if text:
-            notes[snap.name] = text
+            notes[sp.name] = text
         else:
-            notes.pop(snap.name, None)
+            notes.pop(sp.name, None)
         save_notes(name, notes)
         self._notes = notes
-        self.table.item(i, 5).setText(text)  # 备注列立即反映, 不再弹状态栏消息
+        self._notes_by_name[name] = notes
+        self.tree.currentItem().setText(COL_NOTE, text)  # 备注列立即反映, 不再弹状态栏消息
 
 
 def main():
@@ -883,3 +1034,17 @@ def main():
 
 if __name__ == "__main__":
     main()
+COL_WHEN, COL_LEVEL, COL_SIZE, COL_STATE, COL_NOTE = range(5)  # 列表各列; 角色名放在组头, 行里不再重复
+
+class GroupTree(QtWidgets.QTreeWidget):
+    """按局分组的备份列表: 组头单击即展开/收起(点在展开箭头上由 QTreeView 自己处理, 这里不重复切换)"""
+
+    def mousePressEvent(self, event):
+        pos = event.position().toPoint()
+        index = self.indexAt(pos)
+        super().mousePressEvent(event)  # 先让 QTreeView 完成选中, 再切换展开
+        if index.isValid() and not index.parent().isValid() and pos.x() >= self.indentation():
+            item = self.itemAt(pos)
+            if item is not None:
+                item.setExpanded(not item.isExpanded())
+
