@@ -496,6 +496,21 @@ def load_manifest(snap: Path) -> dict | None:
         return None
 
 
+def verify_snapshot(snap: Path) -> str | None:
+    """一份快照的完整体检(只读): LSPK 结构校验 + 与落地清单逐文件比对; 返回 None 表示完好"""
+    lsv = snap / "HonourMode.lsv"
+    if not lsv.exists():
+        return "缺少 HonourMode.lsv"
+    problem = lsv_error(lsv)
+    if problem is None:
+        recorded = load_manifest(snap)
+        if recorded is not None:
+            problem = verify_tree(snap, recorded)
+            if problem is not None:
+                problem = f"与落地清单不符({problem})"
+    return problem
+
+
 def rollback_restore(j: dict) -> str:
     """恢复中途失败后的复原: 让现场回到恢复前的样子. 返回 rolled_back / incomplete
     全靠内容识别哪个目录是旧现场存档(清单比对), 不靠位置猜"""
@@ -524,8 +539,9 @@ def rollback_restore(j: dict) -> str:
 
 
 def recover_journal() -> list[str]:
-    """完成或回滚上次没做完的恢复(断电/被杀). 幂等, 守护与 GUI 启动时调用. 返回处理说明
-    判断全靠内容: dest 是新副本/旧现场, staging 是新副本/旧现场, replaced 是旧现场, 逐一比对清单"""
+    """完成或回滚上次没做完的恢复(断电/被杀). 幂等, 守护与 GUI 启动时调用. 返回处理说明.
+    判断全靠内容: dest 是新副本/旧现场, staging 是新副本/旧现场, replaced 是旧现场, 逐一比对清单;
+    日志阶段还停在 copying 的, 现场存档一个字节都没动过, 只需清理暂存"""
     notes = []
     d = journal_dir()
     for p in sorted(d.glob("*.json")) if d.is_dir() else []:
@@ -539,36 +555,39 @@ def recover_journal() -> list[str]:
         manifest, live_before, had_live = j["manifest"], j.get("live_before"), j.get("had_live")
         outcome = "incomplete"
         try:
-            dest_is_new = dest.exists() and verify_tree(dest, manifest) is None
-            dest_is_old = bool(had_live and live_before is not None and dest.exists()
-                               and verify_tree(dest, live_before) is None)
-            staging_is_new = staging.exists() and verify_tree(staging, manifest) is None
-            staging_is_old = bool(had_live and live_before is not None and staging.exists()
-                                  and verify_tree(staging, live_before) is None)
-            replaced_is_old = bool(had_live and replaced.exists() and
-                                   (live_before is None or verify_tree(replaced, live_before) is None))
-            if dest_is_new:  # 新副本已就位; 交换后旧现场还躺在 staging 的话归档到 _replaced
-                if had_live and not replaced.exists() and staging_is_old:
-                    replaced.parent.mkdir(parents=True, exist_ok=True)
-                    staging.rename(replaced)
-                outcome = "done"
-            elif dest_is_old:  # 还没动现场就中断
+            if j.get("phase") == "copying":
                 outcome = "aborted"
-            elif staging_is_new:  # 新副本在暂存, 现场已空或是坏副本: 放进去(旧档已在 _replaced)
-                if dest.exists():
-                    shutil.rmtree(dest)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                staging.rename(dest)
-                fsync_path(dest.parent, True)
-                outcome = "done"
-            elif had_live and (replaced_is_old or staging_is_old):  # 新副本没了/坏了, 旧档在手: 回滚
-                if dest.exists():
-                    shutil.rmtree(dest)
-                (replaced if replaced_is_old else staging).rename(dest)
-                fsync_path(dest.parent, True)
-                outcome = "rolled_back"
-            elif j.get("phase") == "copying" or not had_live:
-                outcome = "aborted"
+            else:
+                dest_is_new = dest.exists() and verify_tree(dest, manifest) is None
+                dest_is_old = bool(had_live and live_before is not None and dest.exists()
+                                   and verify_tree(dest, live_before) is None)
+                staging_is_new = staging.exists() and verify_tree(staging, manifest) is None
+                staging_is_old = bool(had_live and live_before is not None and staging.exists()
+                                      and verify_tree(staging, live_before) is None)
+                replaced_is_old = bool(had_live and replaced.exists() and
+                                       (live_before is None or verify_tree(replaced, live_before) is None))
+                if dest_is_new:  # 新副本已就位; 交换后旧现场还躺在 staging 的话归档到 _replaced
+                    if had_live and not replaced.exists() and staging_is_old:
+                        replaced.parent.mkdir(parents=True, exist_ok=True)
+                        staging.rename(replaced)
+                    outcome = "done"
+                elif dest_is_old:  # 还没动现场就中断
+                    outcome = "aborted"
+                elif staging_is_new:  # 新副本在暂存, 现场已空或是坏副本: 放进去(旧档已在 _replaced)
+                    if dest.exists():
+                        shutil.rmtree(dest)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    staging.rename(dest)
+                    fsync_path(dest.parent, True)
+                    outcome = "done"
+                elif had_live and (replaced_is_old or staging_is_old):  # 新副本没了/坏了, 旧档在手: 回滚
+                    if dest.exists():
+                        shutil.rmtree(dest)
+                    (replaced if replaced_is_old else staging).rename(dest)
+                    fsync_path(dest.parent, True)
+                    outcome = "rolled_back"
+                elif not had_live:
+                    outcome = "aborted"
         except Exception as e:
             notes.append(f"恢复日志 {p.stem} 处理出错: {e}")
         j["phase"] = outcome
@@ -585,6 +604,7 @@ def recover_journal() -> list[str]:
             notify(f"{label} 的恢复需要人工处理", f"自动复原失败, 现场存档目录: {dest}; 旧存档可能在 {replaced}")
     remove_lock()  # 到这里不可能有活着的恢复(持锁进程不在才会摘)
     return notes
+
 
 
 def cmd_restore(args):
@@ -633,17 +653,11 @@ def cmd_restore(args):
             + ("(现场存档会先移入 _replaced)" if dest.exists() else "(现场没有这一局的存档, 将重建)"))
         return 0
     # 预检: 备份本身必须完好, 否则一个字节都不碰现场
-    lsv = chosen / "HonourMode.lsv"
-    problem = lsv_error(lsv) if lsv.exists() else "备份缺少 HonourMode.lsv"
-    recorded = load_manifest(chosen)
-    if problem is None and recorded is not None:
-        problem = verify_tree(chosen, recorded)
-        if problem is not None:
-            problem = f"备份与落地时的清单不符({problem})"
+    problem = verify_snapshot(chosen)
     if problem is not None:
         log(f"✋ 备份 {chosen.name} 校验不过({problem}), 没有改动任何文件")
         return 1
-    manifest = recorded or folder_manifest(chosen)
+    manifest = load_manifest(chosen) or folder_manifest(chosen)
     if game_running():
         log("✋ BG3 正在运行! 请先完全退出游戏再恢复")
         return 1
@@ -716,6 +730,32 @@ def cmd_restore(args):
     return 0
 
 
+def cmd_verify(args):
+    """只读体检: 对所有存档的所有快照做结构校验 + 清单比对, 顺带核对现场存档; 任一份有问题返回 1"""
+    only = getattr(args, "save", None)
+    names = [n for n in backup_save_names() if not only or n == only]
+    if not names:
+        print("备份区没有存档")
+        return 1
+    bad = 0
+    for name in names:
+        snaps = snapshots_for(name)
+        live = "有现场存档" if any(s.name == name for s in honour_saves()) else "无现场存档"
+        print(f"\n{save_label(name)} ({name}) — {len(snaps)} 份, {live}")
+        for p in snaps:
+            problem = verify_snapshot(p)
+            note = "" if load_manifest(p) is not None else "  (无清单, 只做了结构校验)"
+            if problem is None and load_manifest(p) is None and getattr(args, "write_manifests", False):
+                write_json(p / "_manifest.json",
+                           {"created": datetime.now().isoformat(timespec="seconds"), "files": folder_manifest(p),
+                            "backfilled": True})
+                note = "  (已补写清单)"
+            print(f"  {p.name}  {'OK' if problem is None else '✗ ' + problem}{note}")
+            bad += problem is not None
+    print(f"\n结论: {'全部完好' if bad == 0 else f'{bad} 份有问题'}")
+    return 0 if bad == 0 else 1
+
+
 def cmd_delete(args):
     if args.id is None:
         log("delete 需要 --id")
@@ -770,11 +810,15 @@ def main():
     d = sub.add_parser("delete", help="删除指定备份")
     d.add_argument("--id", type=int, default=None)
     sub.add_parser("status", help="当前状态")
+    v = sub.add_parser("verify", help="校验所有备份的完整性(只读)")
+    v.add_argument('--save', metavar='存档名', default=None, help='只校验这一个存档')
+    v.add_argument('--write-manifests', action='store_true',
+                   help='给没有清单且结构完好的旧快照补写 _manifest.json(这是本命令唯一的写操作)')
     args = ap.parse_args()
     cmds = {"backup": cmd_backup, "watch": cmd_watch, "list": cmd_list,
             "restore": cmd_restore, "prune": lambda a: sum(prune(d.name) for d in
                 BACKUP_ROOT.glob("*__HonourMode")) or print("无需清理") or 0,
-            "delete": cmd_delete, "status": cmd_status}
+            "delete": cmd_delete, "status": cmd_status, "verify": cmd_verify}
     sys.exit(cmds[args.cmd](args))
 
 

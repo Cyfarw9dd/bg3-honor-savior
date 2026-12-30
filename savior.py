@@ -349,6 +349,22 @@ class _RestoreWorker(QtCore.QThread):
         self.done.emit(rc)
 
 
+class _VerifyWorker(QtCore.QThread):
+    """在工作线程里跑核心的只读体检(cmd_verify), 把标准输出收集成文本发回来"""
+    done = QtCore.Signal(str)
+
+    def run(self):
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            try:
+                bk.cmd_verify(Namespace(save=None))
+            except Exception as exc:
+                print(f"校验出错: {exc!r}")
+        self.done.emit(buf.getvalue())
+
+
 class GroupTree(QtWidgets.QTreeWidget):
     """按局分组的备份列表: 组头单击即展开/收起(点在展开箭头上由 QTreeView 自己处理, 这里不重复切换)"""
 
@@ -431,6 +447,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_show_sb.setCheckable(True)
         self.act_show_sb.setChecked(True)
         self.act_show_sb.toggled.connect(self.statusBar().setVisible)
+        menu.addAction("校验所有备份…").triggered.connect(self.do_verify)
         menu.addSeparator()
         menu.addAction("关于 荣誉救星").triggered.connect(lambda: QtWidgets.QMessageBox.about(
             self, "关于 荣誉救星",
@@ -1082,6 +1099,32 @@ class MainWindow(QtWidgets.QMainWindow):
         save_notes(name, notes)
         self._notes = notes
         self.refresh()
+
+    def do_verify(self):
+        """只读体检全部备份(结构 + 清单), 在工作线程里跑; 结果弹非模态框"""
+        if self._busy:
+            return
+        self._busy = True
+        self._update_actions()
+        self.statusBar().showMessage("正在校验所有备份…")
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
+        self._worker = _VerifyWorker()
+        self._worker.done.connect(self._verify_done)
+        self._worker.start()
+
+    def _verify_done(self, text):
+        QtWidgets.QApplication.restoreOverrideCursor()
+        self.statusBar().clearMessage()
+        self._busy = False
+        self._worker = None
+        self._update_actions()
+        box = QtWidgets.QMessageBox(self)
+        box.setWindowTitle("备份体检")
+        box.setIcon(QtWidgets.QMessageBox.Icon.Information)
+        box.setText(text.strip() or "(没有输出)")
+        box.setStandardButtons(QtWidgets.QMessageBox.StandardButton.Ok)
+        box.setModal(False)
+        box.show()
 
     def save_note(self):
         snap = self.current_snapshot()
