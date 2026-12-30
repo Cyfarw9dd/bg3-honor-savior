@@ -350,7 +350,10 @@ def prune(save_name: str, protect: str | None = None) -> int:
     snaps = snapshots_for(save_name)
     victims = [p for p in snaps[:-KEEP] if p.name != protect] if len(snaps) > KEEP else []
     for v in victims:
-        shutil.rmtree(v)
+        try:
+            shutil.rmtree(v)
+        except FileNotFoundError:
+            pass  # 刚被 GUI 移进回收站, 不算失败
     if victims:
         log(f"轮转: 删除 {len(victims)} 份旧备份 (保留 {len(snaps) - len(victims)})")
     return len(victims)
@@ -447,8 +450,11 @@ def _log_once(counter: dict, key: str, msg: str) -> int:
 def cmd_watch(args):
     if not require_user():
         return 1
-    for note in recover_journal():  # 必须先于 cleanup_stale_tmp: _staging 里可能还有旧现场存档的唯一副本
-        log(note)
+    try:
+        for note in recover_journal():  # 必须先于 cleanup_stale_tmp: _staging 里可能还有旧现场存档的唯一副本
+            log(note)
+    except Exception as e:  # 复原出错不能让守护进入 systemd 重启循环; 下次巡检再试
+        log(f"错误: 启动复原异常: {e}")
     try:
         cleanup_stale_tmp()
     except Exception as e:  # 清理出问题不能挡住守护启动
@@ -619,8 +625,11 @@ def write_journal(stamp: str, data: dict) -> None:
 def _drop_staging(staging: Path) -> None:
     """清掉这次恢复的暂存目录; _staging 空了也一并摘掉"""
     shutil.rmtree(staging.parent, ignore_errors=True)
-    if staging_dir().exists() and not any(staging_dir().iterdir()):
-        staging_dir().rmdir()
+    try:
+        if staging_dir().exists() and not any(staging_dir().iterdir()):
+            staging_dir().rmdir()
+    except OSError:
+        pass  # 非空或没权限都无妨: 下次清理再试, 不能因此炸掉调用方
 
 
 def load_manifest_state(snap: Path):
