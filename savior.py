@@ -743,6 +743,9 @@ class MainWindow(QtWidgets.QMainWindow):
         # cmd_backup 的返回值不可靠(快照超时放弃时仍返回 0), 以快照目录的前后差判断成败
         if {p for _, p in self.rows} - before:
             return  # 新行出现并选中即反馈, 不弹框
+        if any("内容" in m for m in _logs):
+            self._notify("存档内容与最近一份备份相同, 未重复创建")
+            return
         if any("跳过" in m for m in _logs):
             self._notify("刚刚已生成过同一秒的备份, 未重复创建")
             return

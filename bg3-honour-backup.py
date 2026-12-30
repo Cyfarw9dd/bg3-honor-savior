@@ -14,6 +14,7 @@
   - 只处理 Story/*__HonourMode 文件夹(荣誉模式存档)
   - 快照前等待文件"稳定"(1.5s 内大小+mtime 不变), 避免复制到半写的存档
   - 快照先写入 .tmp 再原子改名, 断电/中断不会留下坏备份
+  - 快照前比对 HonourMode.lsv 的 md5, 与该存档最近一份备份相同则不新建(只刷新截图)
   - watch 模式下发现存档消失(团灭删档)会高声提醒
 """
 import argparse
@@ -73,6 +74,12 @@ def game_running() -> bool:
     return any(p and "pgrep" not in p for p in out.splitlines())
 
 
+def file_md5(path: Path) -> str | None:
+    """文件 md5; 文件不存在返回 None"""
+    import hashlib
+    return hashlib.md5(path.read_bytes()).hexdigest() if path.exists() else None
+
+
 def snapshot(save_dir: Path, reason: str) -> Path | None:
     """把存档文件夹快照到备份区, 返回快照目录"""
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -84,6 +91,22 @@ def snapshot(save_dir: Path, reason: str) -> Path | None:
     if not wait_stable(save_dir):
         log(f"警告: {save_dir.name} 持续写入超时, 放弃本次快照")
         return None
+    # 内容去重: 现场存档与最近一份备份相同时不新建快照, 只把截图换成最新的
+    snaps = snapshots_for(save_dir.name)
+    live_lsv, live_webp = save_dir / "HonourMode.lsv", save_dir / "HonourMode.WebP"
+    if snaps and live_lsv.exists():
+        latest = snaps[-1]
+        if file_md5(live_lsv) == file_md5(latest / "HonourMode.lsv"):
+            thumb = latest / "HonourMode.WebP"
+            if live_webp.exists() and (not thumb.exists() or
+                                       thumb.read_bytes() != live_webp.read_bytes()):
+                tmp_thumb = thumb.with_suffix(".WebP.tmp")
+                shutil.copy2(live_webp, tmp_thumb)
+                tmp_thumb.replace(thumb)
+                log(f"跳过: 存档内容与最近备份 {latest.name} 相同, 只更新了截图")
+            else:
+                log(f"跳过: 存档内容与最近备份 {latest.name} 相同, 未重复创建")
+            return latest
     BACKUP_ROOT.mkdir(parents=True, exist_ok=True)
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(save_dir, tmp)
