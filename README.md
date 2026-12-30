@@ -1,97 +1,97 @@
-# BG3 荣誉救星 (bg3-honor-savior)
+# BG3 Honour Savior (bg3-honor-savior)
 
-博德之门 3 荣誉模式存档备份: systemd 守护自动快照, GUI / TUI / CLI 三套前端共用同一份核心逻辑。核心只依赖 Python 标准库; 守护不依赖 GUI, GUI 关掉或崩掉不影响自动备份。面向 agent 的规则见 [AGENTS.md](AGENTS.md)。
+Save backup for Baldur's Gate 3 Honour Mode: a systemd daemon takes automatic snapshots while the GUI / TUI / CLI front ends share one core. The core depends only on the Python standard library; the daemon does not depend on the GUI, so closing or crashing the GUI never stops automatic backups. Standing rules for agents live in [AGENTS.md](AGENTS.md).
 
-## 运行
+## Running
 
 ```bash
-python3 savior.py                      # GUI(应用菜单里也有「BG3 荣誉救星」)
+python3 savior.py                      # GUI (also in the application menu as "BG3 荣誉救星")
 python3 bg3-honour-tui.py              # TUI
-python3 bg3-honour-backup.py status    # CLI: status | backup [--save 存档名] | list | restore [N] [--save 存档名] [--dry-run] | prune | delete --id N | verify [--save 存档名] [--write-manifests] | honour | watch
+python3 bg3-honour-backup.py status    # CLI: status | backup [--save NAME] | list | restore [N] [--save NAME] [--dry-run] | prune | delete --id N | verify [--save NAME] [--write-manifests] | honour | watch
 ```
 
-依赖: Python 3.14+(标准库 `compression.zstd`); GUI 另需 PySide6; 系统通知需要 `notify-send`。守护状态: `systemctl --user status bg3-honour-backup`(GUI 状态栏也会显示)。
-守护检测到存档消失(团灭删档)时发 critical 系统通知; 某一局的荣誉模式被关闭(见下节)也只通知一次; 自动快照失败发普通通知。标题带主控角色名(来自备份区的 `_labels.json`)。
-`bg3-honour-backup.py honour` 只读列出每一局的荣誉模式状态(存档内标记 + 档案禁用列表)。
-CLI 与 TUI 已冻结, 不再维护; 它们与守护、GUI 共用的核心(`bg3-honour-backup.py`)仍在维护。
+Requirements: Python 3.14+ (standard-library `compression.zstd`); the GUI additionally needs PySide6; system notifications need `notify-send`. Daemon status: `systemctl --user status bg3-honour-backup` (the GUI status bar shows it too).
+The daemon sends a critical system notification when a save disappears (party wipe); a run whose Honour Mode has been switched off (see below) is announced once; a failed automatic snapshot gets a normal notification. Titles carry the party leader's name (from `_labels.json` in the backup area).
+`bg3-honour-backup.py honour` lists, read-only, the Honour Mode state of every run (the in-save flag plus the profile's disabled-session list).
+The CLI and the TUI are frozen and no longer maintained; the core they share with the daemon and the GUI (`bg3-honour-backup.py`) is still maintained.
 
-## GUI 功能
+## GUI features
 
-- 备份列表按局分组: 组头是主控角色名(读存档内 `LeaderName` 属性, 任何文字都能取; 读不到时用存档名前 8 位)+ 份数 + 占用 + 现场存档状态, 这一局荣誉模式被关闭时追加「⚠ 荣誉模式已关闭」, 单击组头展开/收起; 最近活动的一局默认展开并选中其最新一份, 其余收起, 你手动改过的展开状态在自动刷新后保持; 组内与组间都新的在前
-- 备份行: 存档自带 WebP 截图缩略图 + 时间/地点/大小/状态/备注, 与现场存档 md5 相同的行标“当前存档”并加粗, 快照里已被转为自定义模式的行标「荣誉已关闭」
-- 详情面板: 大截图 + 元信息 + 每备份备注(存各存档目录下的 `_notes.json`, 不污染快照本体; 列表的备注列同步显示); 选中组头时显示该局摘要, 现场存档一行始终跟随所选行所属的局
-- 立即备份(选中备份行或组头时只备份那一局, 没选中则备份全部) / 恢复(游戏运行拦截 + `_replaced` 回收站 + 逐文件校验) / 移到回收站 / 刷新; 备份与恢复都在工作线程里跑, 窗口不卡
-- 立即备份与守护自动快照都会先比对存档内容: 与该存档最近一份备份相同就不新建行, 只把截图换成最新的
-- 托盘常驻: 关窗收进托盘, 单击托盘图标恢复显示, 托盘菜单退出
-- 状态栏常驻游戏/守护状态与备份占用; 操作成功的反馈走状态栏消息, 失败才弹框
-- 工具栏右侧 ☰ 菜单(显示状态栏、关于); 记住窗口大小、分割条与状态栏显隐(`~/.config/bg3-honor-saviorrc`)
-- 无存档或无备份时列表区显示占位页(立即备份 / 刷新), 无选中行时对应动作禁用
-- 回到前台(从托盘点回、切回窗口)自动刷新, 显示期间每 15 秒刷新一次, 状态栏的游戏 / 守护状态跟着更新
-- 某一局团灭后它的组仍在(标“无现场存档, 可恢复重建”), 可直接恢复重建; TUI 已冻结, 不从备份区建行, 团灭后请在 GUI 恢复
-- 用户收起的组在自动刷新后仍收起; 正在输入、尚未保存的备注不会被自动刷新冲掉
-- 恢复进行中动作全禁用、不关窗不退出、不自动刷新; 确认框说明原子替换与自动回滚; Steam Cloud 在追踪这局存档时提示「冲突选本地文件, 团灭后恢复建议先离线进游戏做一次新保存再联网」; 失败时把核心日志摊开(含回滚结果)
-- ☰ 菜单「校验所有备份…」: 对每份快照做结构校验 + 清单比对, 结果非模态弹出
-- 不允许把「已经没有现场存档的那一局」仅存的最后一份备份移到回收站
+- Backup list grouped by run: the group header shows the party leader (read from the save's `LeaderName` attribute, so any script works; falls back to the first 8 characters of the save name), the snapshot count, the space used and the live-save state; a run whose Honour Mode is off gets “⚠ 荣誉模式已关闭” appended. A single click on the header expands or collapses it. The most recently active run is expanded with its newest snapshot selected, the other runs start collapsed, and your own expand/collapse choices survive the automatic refresh. Newest first, both within a group and between groups.
+- Backup rows: the save's own WebP screenshot as thumbnail plus time / location / size / status / note. Rows whose md5 equals the live save are bold and marked “当前存档” (current save); snapshots that were converted to Custom Mode are marked “荣誉已关闭”.
+- Detail panel: large screenshot, metadata and a per-backup note (stored in `_notes.json` inside the save's backup directory, never inside the snapshot; the list's note column mirrors it). Selecting a group header shows that run's summary; the live-save line always follows the run of the selected row.
+- Back up now (only the selected run when a row or a header is selected, all runs otherwise) / Restore (blocks while the game runs, `_replaced` recycle bin, per-file verification) / Move to trash / Refresh. Backup and restore run in worker threads, so the window never freezes.
+- Both manual and automatic snapshots compare the save's content first: when it matches the run's newest backup no new row is created and only the screenshot is refreshed.
+- Tray resident: closing the window hides it to the tray, a single click on the tray icon brings it back, the tray menu quits.
+- Status bar: game / daemon state and backup usage; success feedback goes through status-bar messages, only failures open dialogs.
+- ☰ menu at the right end of the toolbar (show status bar, about); window size, splitter position and status-bar visibility are remembered (`~/.config/bg3-honor-saviorrc`).
+- Placeholder page when there is no save or no backup (Back up now / Refresh); actions are disabled while nothing is selected.
+- Refreshes automatically when the window returns to the foreground (from the tray or a window switch) and every 15 seconds while visible; the game / daemon state in the status bar follows.
+- After a party wipe the run's group stays (marked “无现场存档, 可恢复重建” — no live save, can be rebuilt) and can be restored directly. The frozen TUI never lists backups once the live save is gone; restore from the GUI.
+- Groups you collapsed stay collapsed across refreshes; a note you are still typing is not wiped by the automatic refresh.
+- While a restore is running every action is disabled, the window cannot be closed, the app cannot quit and nothing refreshes. The confirmation explains the atomic swap and the automatic rollback; when Steam Cloud is tracking the run it warns to keep local files if Steam reports a conflict and, after a wipe restore, to play offline and make a new save before going online. Failures show the core's log tail, including the rollback result.
+- ☰ menu “校验所有备份…” (verify all backups): structural check plus manifest comparison for every snapshot, reported in a non-modal dialog.
+- The last remaining backup of a run that no longer has a live save cannot be moved to the trash.
 
-## 存档安全
+## Save safety
 
-目标: 工具本身永远不可能成为存档丢失或损坏的原因. 为此:
+Goal: the tool itself can never be the cause of a lost or corrupted save. To that end:
 
-- **现场存档从不被原地写入**; 唯一的移除是同一文件系统(btrfs 子卷)内的 `rename` 进 `_replaced/`, 任何时刻存档目录都是完整的
-- **快照**: 等存档稳定 → 复制到 `.tmp` → LSPK 结构校验 + 复制期间未再写入 → 写 `_manifest.json`(逐文件 md5) → fsync → 原子改名; 任一步不过就丢弃, 不留残骸
-- **恢复**: 先校验备份(结构 + 清单), 不过则一个字节都不碰现场 → 复制到 `_staging/`(同一文件系统)并逐文件核对 → 写 `_journal/` → `renameat2(RENAME_EXCHANGE)` 原子交换(不支持时退化为两次 rename) → 旧现场归档进 `_replaced/<微秒戳>/` → 复核全部文件; **任何一步失败自动回滚**并发系统通知
-- **中断恢复**: 断电/被杀留下的 `_journal/` 由守护或 GUI 启动时自动完成或回滚(守护启动时先复原再清残留, 之后每小时再巡一遍), 并告知结果; `_restore.lock` 让守护在恢复期间不报警、不快照, 别人正在进行的恢复不会被碰
-- **只挪不删**: 现场路径上内容与工具清单不符的目录(游戏或 Steam 在窗口里写了东西)绝不 rmtree, 整个挪到 `_replaced/<戳>-prerollback/` 留证
-- **并发**: GUI 与守护同一秒各拍一份快照不会互删暂存, 恰好落地一份; 两个恢复互斥; 时钟回拨不会把刚替换下来的现场当旧货删
-- **防呆**: root 运行拒绝一切写操作(含 GUI 启动); `_replaced` 保留最近 20 次; 陈旧 `.tmp`/`_staging`/空壳目录自动清理, 未完结日志引用的暂存不碰; 备注与标签文件原子写, 解析失败或顶层不是对象都改名留证而不静默清空; 团灭局的最后一份备份不可删(实时看盘, 杂项目录不算备份)
-- **可验证**: `verify` 只读体检全部快照(清单损坏报 ✗, `--write-manifests` 只给没有清单的补写); `python3 -m unittest discover tests` 用崩溃注入、并发与 GUI 压力验证以上不变量
+- **The live save is never written in place.** The only removal is a `rename` into `_replaced/` on the same filesystem (a btrfs subvolume), so the save directory is complete at every instant.
+- **Snapshot**: wait for the save to stabilise → copy to `.tmp` → LSPK structural check plus confirmation that the save was not written during the copy → write `_manifest.json` (per-file md5) → fsync → atomic rename. Any failed step discards the copy and leaves nothing behind.
+- **Restore**: verify the backup first (structure plus manifest) and touch nothing if it fails → copy to `_staging/` (same filesystem) and verify every file → write `_journal/` → atomic swap with `renameat2(RENAME_EXCHANGE)` (two renames as fallback) → archive the previous live save into `_replaced/<microsecond stamp>/` → re-verify every file. **Any failure rolls back automatically** and raises a system notification.
+- **Crash recovery**: a `_journal/` left behind by a power loss or a kill is completed or rolled back automatically the next time the daemon or the GUI starts (the daemon recovers first, then cleans, and sweeps hourly) and reports what it did. `_restore.lock` keeps the daemon from alarming or snapshotting during a restore, and a restore still running in another process is never touched.
+- **Move aside, never delete**: a live-path directory whose content does not match the tool's manifest (the game or Steam wrote something in the window) is never rmtree'd; it is moved whole to `_replaced/<stamp>-prerollback/` as evidence.
+- **Concurrency**: the GUI and the daemon snapshotting in the same second never delete each other's staging and exactly one snapshot lands; two restores are mutually exclusive; a clock set backwards never makes pruning delete the live save that was just replaced.
+- **Fool proofing**: running as root refuses every write, including GUI startup; `_replaced` keeps the latest 20 entries; stale `.tmp`, `_staging` and empty-shell directories are cleaned automatically while staging referenced by an unfinished journal is left alone; notes and labels are written atomically, and a file that fails to parse or whose top level is not an object is renamed as evidence instead of being silently emptied; the last backup of a wiped run cannot be deleted (checked on disk; junk directories do not count).
+- **Verifiable**: `verify` is a read-only health check of every snapshot (a corrupt manifest reports ✗; `--write-manifests` only fills in snapshots that have none); `python3 -m unittest discover tests` validates the invariants above with crash injection, concurrency and GUI stress.
 
-工具之外、无法控制的: Steam 云同步(团灭后恢复: 恢复前把 Steam 切离线, 进游戏先做一次新保存再联网——若恢复的正是上次上传云端的那份, Steam 可能不弹框直接应用云端状态[推测]; 平时若弹冲突请选本地文件)、硬件与断电、手动删除备份区或清空回收站、游戏自身的存档行为. 冻结的 TUI 的 d 键与 CLI 的 `delete` 不经过核心的最后一份保护, 删除请在 GUI 做.
+Outside the tool's control: Steam Cloud (after a wipe restore, set Steam offline before restoring, make a new save in game, then go online — if the restored save is the very version last uploaded, Steam may apply the cloud state without a dialog [inferred]; if a conflict dialog appears, keep the local files), hardware and power loss, deleting the backup area or emptying the trash by hand, and the game's own save behaviour. The frozen TUI's `d` key and the CLI's `delete` bypass the last-backup protection; delete from the GUI.
 
-## 荣誉模式的状态在哪
+## Where Honour Mode lives
 
-荣誉模式是否还有效由**两处标记**决定(本机已解码核实, 详见 `docs/lsv-format.md`):存档包内 `meta.lsf` 的 `DisabledSingleSave` / `DishonorDifficultySelection`, 和玩家档案 `profile8.lsf` 的 `DisabledSingleSaveSessions` 列表(session GUID)。团灭后选「以自定义模式继续」, 游戏会改这两处(推断, 与社区工具一致)。
+Whether Honour Mode is still in effect is decided by **two flags** (decoded and verified on this machine, see `docs/lsv-format.md`): `DisabledSingleSave` / `DishonorDifficultySelection` inside the save's `meta.lsf`, and the `DisabledSingleSaveSessions` list (session GUIDs) in the player profile `profile8.lsf`. Choosing "continue in Custom Mode" after a wipe changes both (inferred; consistent with the community tools).
 
-- **恢复一份团灭前的快照**: 存档侧标记随整个 `.lsv` 一起还原, 荣誉规则回来; 档案侧那条 GUID **不处理**(复活功能未实现)——所以恢复后若游戏仍把这一局当自定义模式, 需要另行处理档案
-- 工具能**看见**两处: 守护在档案把这局列进禁用列表、或新快照里 `DisabledSingleSave` 为真时各发一次通知; GUI 组头/状态列/详情面板都有标记
-- 恢复前关 Steam Cloud(档案与存档都在它的同步范围内)
+- **Restoring a pre-wipe snapshot** restores the in-save flag together with the whole `.lsv`, so the honour rules come back; the GUID in the profile is **not touched** (no revive feature yet). If the game still treats the run as Custom Mode after a restore, the profile needs separate handling.
+- The tool can **see** both: the daemon notifies once when the profile lists the run or when a fresh snapshot carries `DisabledSingleSave` true; the GUI marks it in the group header, the status column and the detail pane.
+- Turn Steam Cloud off before restoring (both the profile and the save are inside its sync scope).
 
-## 快捷键
+## Shortcuts
 
-F5 刷新 · Ctrl+B 立即备份 · Ctrl+R 恢复选中 · Del 移到回收站 · 单击组头 展开/收起 · 双击备份行 = 恢复(Ctrl+B / Ctrl+R 为主, 单键 B / R 仍可用)
+F5 refresh · Ctrl+B back up now · Ctrl+R restore selected · Del move to trash · single click on a group header expand/collapse · double click a row = restore (Ctrl+B / Ctrl+R are primary; the single keys B / R still work)
 
-## 架构
+## Architecture
 
 ```
-bg3-honour-backup.py      核心: 快照 / 恢复 / 轮转 / watch 守护 + CLI(CLI、守护、TUI、GUI 共用的单一事实源)
-bg3-save-inspect.py       .lsv 解包(LSPK v18 + LZ4/zstd), 格式见 docs/lsv-format.md
-bg3-honour-tui.py         curses TUI
+bg3-honour-backup.py      core: snapshot / restore / rotation / watch daemon + CLI (single source of truth for CLI, daemon, TUI and GUI)
+bg3-save-inspect.py       .lsv unpacker (LSPK v18 + LZ4/zstd) and read-only LSF decoder; format facts in docs/lsv-format.md
+bg3-honour-tui.py         curses TUI (frozen)
 savior.py                 PySide6 GUI
-smoke_test.py             GUI 冒烟测试
-tests/test_core.py          核心安全不变量的单元测试(临时目录 + 崩溃注入 + 并发, 不碰真实存档)
-tests/test_gui.py           GUI 测试(offscreen; 忙碌守卫、备注保留、收起记忆、删除守卫、线程生命周期压力)
-docs/lsv-format.md        .lsv 格式参考: 头部、文件表、压缩方法、角色名提取
-~/bin/bg3-*.py            指向以上脚本的符号链接, 供终端直接调用
+smoke_test.py             GUI smoke test
+tests/test_core.py        unit tests for the core's safety invariants (temp dirs, crash injection, concurrency; never touches real saves)
+tests/test_gui.py         GUI tests (offscreen: busy guards, note retention, collapse memory, delete guard, thread-lifetime stress)
+docs/lsv-format.md        format reference: LSPK header, file table, compression, LSF v7, honour flags
+~/bin/bg3-*.py            symlinks to the scripts above, for calling them from a terminal
 ~/.config/systemd/user/bg3-honour-backup.service
-                          守护单元, ExecStart 直接运行本目录的 bg3-honour-backup.py watch
+                          the daemon unit; ExecStart runs bg3-honour-backup.py watch from this directory
 ~/.local/share/applications/bg3-honor-savior.desktop
-                          应用菜单入口, 启动 savior.py
-~/backups/bg3-honour/     快照数据: <存档名>/<时间戳>/ 与 <存档名>/_notes.json; 根目录另有 _labels.json(存档名→角色名, 通知用) 与 _replaced/ 回收站
+                          application-menu entry, launches savior.py
+~/backups/bg3-honour/     snapshot data: <save name>/<timestamp>/ and <save name>/_notes.json; the root also holds _labels.json (save name → party leader, used by notifications) and the _replaced/ recycle bin
 ```
 
-TUI 与 GUI 用 importlib 按同目录加载核心(模块名 `bk`)与解包器(`bki`), 不复制核心逻辑。
+The TUI and the GUI load the core (module name `bk`) and the inspector (`bki`) with importlib from the same directory; core logic is never copied.
 
-每份快照目录里有 `_manifest.json`(逐文件 md5, 恢复前按它核对); 备份区根目录的附属物都以 `_` 开头, 枚举快照时一律排除: `_replaced/`(被替换下来的现场存档, 保留最近 20 次)、`_journal/`(恢复日志)、`_staging/`(恢复暂存)、`_restore.lock`(恢复锁)、`_labels.json`(存档名 → 角色名, 通知用).
+Every snapshot directory contains `_manifest.json` (per-file md5, checked before a restore). Everything auxiliary in the backup-area root starts with `_` and is excluded whenever snapshots are enumerated: `_replaced/` (replaced live saves, latest 20 kept), `_journal/` (restore journal), `_staging/` (restore staging), `_restore.lock` (restore lock) and `_labels.json` (save name → party leader, used by notifications).
 
-## 测试
+## Testing
 
 ```bash
-python3 -m unittest discover tests     # 核心(崩溃注入/并发/锁) + GUI(offscreen/线程压力), 约 10 秒
-python3 smoke_test.py     # 真实渲染: 窗口短暂弹出, 读取真实备份数据, 抓图存 screenshot.png
+python3 -m unittest discover tests     # core (crash injection, concurrency, locks) + GUI (offscreen, thread stress); about 10 s
+python3 smoke_test.py     # real rendering: the window flashes briefly, reads the real backups, saves screenshot.png
 ```
 
-offscreen 平台与 `QT_QPA_PLATFORMTHEME=kde` 的组合会段错误, 不要在 headless 下跑。
+The offscreen platform combined with `QT_QPA_PLATFORMTHEME=kde` segfaults; do not run it headless.
 
 ## Roadmap
 
-- [ ] Windows 版决策(单 exe 需求出现时: Go+miqt 或 C++, 本 GUI 冻结为 UX 规格)
+- [ ] Decide on a Windows build (when the need for a single exe appears: Go+miqt or C++, with this GUI frozen as the UX spec)

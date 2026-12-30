@@ -1,119 +1,116 @@
-# .lsv 存档格式(LSPK v18)
+# .lsv save format (LSPK v18)
 
-博德之门 3 的 `.lsv` 是一个 LSPK v18 包。本文记录 `bg3-save-inspect.py`(全量解包)和前端 `_peek`(只解 `meta.lsf` 与 `SaveInfo.json`)依赖的格式事实, 供改动解析代码时查阅。证据标注沿用知识库约定: **已证实** = 在本机真实存档上逐字节核对; **推断** = 由样本规律推出, 未对照 Larian 或 LSLib 实现; **未核查** = 代码有该分支但真实存档未覆盖。
+A Baldur's Gate 3 `.lsv` file is an LSPK v18 package. This document records the format facts that `bg3-save-inspect.py` (full unpack) and the front ends' `_peek` (which only extracts `meta.lsf` and `SaveInfo.json`) depend on, for whoever changes the parsing code. Evidence labels follow the knowledge-base convention: **Verified** = checked byte for byte against real saves on this machine; **Inferred** = derived from sample patterns without consulting Larian's or LSLib's implementation; **Unchecked** = the code has the branch but no real save exercised it.
 
-样本: 2026-12-28 至 12-29 的 19 份荣誉模式快照(同一存档, 游戏版本 4.1.1.7854485, Steam/Proton)。文件表总长不变量与角色名提取在全部 19 份上核对; 全部条目的 flags 与数据块布局在其中 3 份上逐字节核对。
+Samples: 19 Honour Mode snapshots taken 2026-12-28 to 12-29 (one save, game version 4.1.1.7854485, Steam/Proton). The file-table length invariant and the character-name extraction were checked on all 19; the flags and data-block layout of every entry were checked byte for byte on 3 of them.
 
-## 整体布局
+## Overall layout
 
 ```
-0x00  头部, 40 字节
-0x28  数据区: 各条目的压缩块, 顺序与文件表顺序无关
-      文件表: [条目数 u32][LZ4 块长度 u32][LZ4 块 → 条目数 × 272 字节], 末尾即文件末尾
+0x00  header, 40 bytes
+0x28  data area: compressed blocks of the entries, in any order relative to the file table
+      file table: [entry count u32][LZ4 block length u32][LZ4 block → entry count × 272 bytes], ending at end of file
 ```
 
-数据块之间以及最后一个数据块到文件表之间以 `0xad` 填充(样本中 0–63 字节); 样本中所有数据块与文件表的起始偏移都 ≡ 8 (mod 16)。已证实。读取只凭头部与文件表给出的偏移和长度, 不依赖对齐。
+Data blocks, and the gap between the last data block and the file table, are padded with `0xad` (0–63 bytes in the samples); in the samples every data block and the file table start at an offset ≡ 8 (mod 16). Verified. Reading relies only on the offsets and lengths given by the header and the file table, never on alignment.
 
-## 头部(40 字节)
+## Header (40 bytes)
 
-| 偏移 | 类型 | 样本值 | 含义 | 证据 |
+| Offset | Type | Sample | Meaning | Evidence |
 |---|---|---|---|---|
-| 0x00 | char[4] | `LSPK` | 签名 | 已证实 |
-| 0x04 | u32 | 18 | 包版本; 工具只接受 18 | 已证实 |
-| 0x08 | u64 | — | 文件表偏移 | 已证实 |
-| 0x10 | u32 | — | 文件表总长 = LZ4 块长度 + 8(含前两个 u32) | 已证实(19 份均相等) |
-| 0x14 | u16 | 0 | 恒为 0; 推断为包标志 | 推断 |
-| 0x16 | byte[16] | — | 随存档变化; 推断为文件表 MD5 | 推断 |
-| 0x26 | u16 | 1 | 恒为 1; 推断为分卷数 | 推断 |
+| 0x00 | char[4] | `LSPK` | signature | Verified |
+| 0x04 | u32 | 18 | package version; the tool accepts only 18 | Verified |
+| 0x08 | u64 | — | file-table offset | Verified |
+| 0x10 | u32 | — | total file-table length = LZ4 block length + 8 (the two leading u32) | Verified (equal on all 19) |
+| 0x14 | u16 | 0 | always 0; inferred package flags | Inferred |
+| 0x16 | byte[16] | — | changes with the save; inferred file-table MD5 | Inferred |
+| 0x26 | u16 | 1 | always 1; inferred number of volumes | Inferred |
 
-## 文件表
+## File table
 
-文件表偏移处先是两个小端 u32: 条目数 `num`、LZ4 块长度 `comp`(即头部文件表总长减 8); 紧跟 `comp` 字节的裸 LZ4 块(无帧头), 解压后恰为 `num × 272` 字节, 每条目 272 字节:
+At the file-table offset come two little-endian u32 — the entry count `num` and the LZ4 block length `comp` (the header's total file-table length minus 8) — followed by `comp` bytes of a raw LZ4 block (no frame header) that decompresses to exactly `num × 272` bytes, 272 per entry:
 
-| 条目内偏移 | 类型 | 含义 |
+| Offset in entry | Type | Meaning |
 |---|---|---|
-| 0 | char[256] | 路径, ASCII, NUL 填充, 可含 `/`(如 `LevelCache/WLD_Main_A.lsf`) |
-| 256 | u32 | 数据块偏移, 低 32 位 |
-| 260 | u16 | 数据块偏移, 高 16 位; 样本中全为 0 |
-| 262 | u8 | 分卷号; 样本中全为 0 |
-| 263 | u8 | flags; 样本中全为 `0x23` |
-| 264 | u32 | sizeOnDisk, 压缩块长度 |
-| 268 | u32 | uncompressedSize, 解压后长度 |
+| 0 | char[256] | path, ASCII, NUL padded, may contain `/` (e.g. `LevelCache/WLD_Main_A.lsf`) |
+| 256 | u32 | data-block offset, low 32 bits |
+| 260 | u16 | data-block offset, high 16 bits; 0 in all samples |
+| 262 | u8 | volume number; 0 in all samples |
+| 263 | u8 | flags; `0x23` in all samples |
+| 264 | u32 | sizeOnDisk, compressed block length |
+| 268 | u32 | uncompressedSize |
 
-`bg3-save-inspect.py` 以 `<IHBBII` 解析条目后 16 字节, 忽略偏移高 16 位与分卷号(单卷存档远小于 4 GiB)。
+`bg3-save-inspect.py` parses the last 16 bytes of an entry as `<IHBBII` and ignores the high 16 offset bits and the volume number (a single-volume save is far below 4 GiB).
 
-### flags 与压缩方法
+### flags and compression methods
 
-`flags & 0x0F` 是压缩方法; 高 4 位工具忽略, 样本中恒为 `0x2`, 含义未核查。
+`flags & 0x0F` is the compression method; the tool ignores the high 4 bits, which were always `0x2` in the samples (meaning unchecked).
 
-| 值 | 方法 | 解码 | 证据 |
+| Value | Method | Decoding | Evidence |
 |---|---|---|---|
-| 0x00 | 无压缩 | 原样 | 未核查 |
-| 0x01 | zlib | `zlib.decompress` | 未核查 |
-| 0x02 | LZ4 块 | `lz4_decode(blob, uncompressedSize)` | 未核查; 文件表本身是同款裸 LZ4 块, 解码器由此已证实 |
-| 0x03 | zstd 帧 | `compression.zstd.ZstdFile` | 已证实(19 份的 `meta.lsf` 与 1 份的全部条目, 块首均为魔数 `28 b5 2f fd`) |
+| 0x00 | none | as is | Unchecked |
+| 0x01 | zlib | `zlib.decompress` | Unchecked |
+| 0x02 | LZ4 block | `lz4_decode(blob, uncompressedSize)` | Unchecked for entries; the file table itself is the same kind of raw LZ4 block, so the decoder is verified through it |
+| 0x03 | zstd frame | `compression.zstd.ZstdFile` | Verified (the `meta.lsf` of all 19 and every entry of 1; block starts with the magic `28 b5 2f fd`) |
 
-## 条目内容
+## Entry contents
 
-荣誉模式存档固定 7 个条目(19 份一致):
+An Honour Mode save always has 7 entries (consistent across all 19):
 
-| 路径 | 解压后大小 | 工具用途 |
+| Path | Uncompressed size | Used by the tool |
 |---|---|---|
-| `meta.lsf` | 4.2 KB | 角色名(见下) |
-| `StorySave.bin` | 38 MB | 不读取 |
-| `Globals.lsf` | 3.0 MB | 不读取 |
-| `HonourMode.WebP` | 142 KB | 存档截图; 快照目录里的同名文件直接作缩略图 |
-| `SaveInfo.json` | 2.2 KB | 关卡等元信息 |
-| `LevelCache/<关卡名>.lsf` | 13 MB | 不读取 |
-| `LevelCache/SYS_CC_I.lsf` | 27 KB | 不读取 |
+| `meta.lsf` | 4.2 KB | party leader, Honour Mode flags (see below) |
+| `StorySave.bin` | 38 MB | not read |
+| `Globals.lsf` | 3.0 MB | not read |
+| `HonourMode.WebP` | 142 KB | the save's screenshot; the file of the same name in a snapshot directory is the thumbnail |
+| `SaveInfo.json` | 2.2 KB | level and other metadata |
+| `LevelCache/<level>.lsf` | 13 MB | not read |
+| `LevelCache/SYS_CC_I.lsf` | 27 KB | not read |
 
-`_peek` 只解压 `meta.lsf` 与 `SaveInfo.json`, 其余条目跳过。
+`_peek` extracts only `meta.lsf` and `SaveInfo.json`; the other entries are skipped.
 
 ### SaveInfo.json
 
-UTF-8 JSON, 顶层键: `Active Party`、`Current Level`、`Difficulty`、`Game Version`、`Platform`、`Save Name`。
+UTF-8 JSON with top-level keys `Active Party`, `Current Level`, `Difficulty`, `Game Version`, `Platform`, `Save Name`.
 
-- `Current Level`: 关卡内部名(样本 `WLD_Main_A`); 前端用 `LEVEL_ZH` 映射为中文, 未登记的显示内部名。
-- `Difficulty`: 数组, 荣誉模式含 `RulesetHonour`。备份工具靠文件夹后缀 `__HonourMode` 识别, 这里是内容层面的旁证。
-- `Active Party.Characters[]`: 每项含 `Origin`、`Race`、`Level`、`Position`、`Subregion`、`Classes[]`(`Main`、`Sub`)与经验值。自定义主角的 `Origin` 为 `Generic`, 不含角色名。
+- `Current Level`: the level's internal name (`WLD_Main_A` in the sample); the front ends map it to Chinese through `LEVEL_ZH` and show the internal name when it is not registered.
+- `Difficulty`: an array that contains `RulesetHonour` for Honour Mode. The backup tool recognises Honour saves by the folder suffix `__HonourMode`; this is corroboration at the content level.
+- `Active Party.Characters[]`: each has `Origin`, `Race`, `Level`, `Position`, `Subregion`, `Classes[]` (`Main`, `Sub`) and experience. A custom player character has `Origin` `Generic` and carries no name here.
 
-### meta.lsf 与角色名
+### meta.lsf and the party leader's name
 
-LSF 二进制: 签名 `LSOF`, 格式版本 7, 引擎版本 700。工具不解析 LSF 结构, 只用 `cjk_strings` 在整段字节里找连续 CJK 字符(首字节 `0xE4–0xE9` 的 3 字节 UTF-8, 即 U+4E00–U+9FFF, 连续 2–12 个), `_peek` 取第一串作角色名。
+`meta.lsf` is an LSF binary (signature `LSOF`, format version 7, engine version 700); its layout is described in the next section. The party leader's name is the `LeaderName` attribute of the root `MetaData` node and is read through the LSF decoder, so any script works.
 
-已证实: 19 份的 `meta.lsf` 中角色名都是全文唯一的 CJK 串, 结束位置距文件末尾 46 字节, 紧前方有 2 字节二进制前缀。
+Legacy heuristic, kept only as a fallback: `cjk_strings` scans the whole of `meta.lsf` for runs of CJK characters (3-byte UTF-8 starting `0xE4–0xE9`, i.e. U+4E00–U+9FFF, 2–12 in a row) and the first run is taken as the name. Verified: in all 19 samples that run is the only CJK string in the file, ends 46 bytes before the end of the file and is preceded by a 2-byte binary prefix. It fails for names without U+4E00–U+9FFF characters (Latin, kana, hangul, extension blocks), for single-character names, and truncates at 12 characters.
 
-提取不到的情形: 角色名不含 U+4E00–U+9FFF 的汉字(英文名、假名、谚文、扩展区汉字)时返回空串, 界面显示“—”; 单字名不匹配; 超过 12 字截到 12 字。
+## LSF v7 (`meta.lsf` / `profile8.lsf`)
 
+`meta.lsf` (inside the save package, 4.2 KB) and the player profile `profile8.lsf` (`PlayerProfiles/Public/`, 7 KB) are both LSF v7 binaries. The read-only decoder `read_lsf` follows the layout of LSLib's implementation (`LSFReader.cs` / `LSFCommon.cs`) and was checked byte for byte against both files on this machine (2026-12-30). Verified:
 
-## LSF v7(`meta.lsf` / `profile8.lsf`)
+- 0x40-byte header: `LSOF` | version u32 = 7 | engine version i64 (700) | ten u32 (uncompressed and on-disk sizes of the string, key, node, attribute and value tables) | compression flags u8 (low 4 bits: 1 zlib, 2 LZ4, 3 zstd) | 3 bytes | table format u32 (1 = V3 adjacency tables, 0 = V2). The five sections follow in the order strings, keys, nodes, attributes, values, and their lengths add up to exactly the file size.
+- String table: u32 bucket count (512 on this machine), then per bucket a u16 string count and per string a u16 length + UTF-8. Names are referenced as (bucket index << 16 | index within bucket).
+- V3 tables (`profile8.lsf`): nodes 16 B `[name, parent, sibling, first attribute]`, attributes 16 B `[name, type+length, next attribute, value offset]`. V2 tables (`meta.lsf`): nodes 12 B `[name, first attribute, parent]`, attributes 12 B `[name, type+length, node index]`, with value offsets accumulated in order of appearance and attributes chained per node. A node without attributes has first attribute `0xFFFFFFFF`.
+- Compression: the string and key tables are raw LZ4 blocks; the other three sections are LZ4 frames (magic `04 22 4D 18`) whose FLG has B.Indep = 0, i.e. **blocks depend on each other** — the whole frame must be decoded as one continuous stream, never block by block.
+- Attribute type ids are BG3's actual numbering, not LSLib's textbook order: 22/23 = NUL-terminated fixed strings, 28 = `[u32 length][UTF-8]`, 31 = UUID (16 B, mixed-endian, same as `uuid.UUID(bytes_le=)`), 32 = Int64, 19 = Bool (1 B), 6 = Float (4 B), 4 = Int32, 5 = UInt32, 2 = Short.
 
-`meta.lsf`(存档包内, 4.2 KB)与玩家档案 `profile8.lsf`(`PlayerProfiles/Public/`, 7 KB)都是 LSF v7 二进制. 只读解码器 `read_lsf` 按 LSLib 官方实现(`LSFReader.cs` / `LSFCommon.cs`)的布局写成, 并在本机两个文件上逐字节核对(2026-12-30)。已证实:
+### The Honour Mode flags (two places)
 
-- 头 0x40 字节: `LSOF` | 版本 u32=7 | 引擎版本 i64(700) | 10 个 u32(字符串表/键表/节点表/属性表/值表各自的未压缩与磁盘大小) | 压缩标志 u8(低 4 位: 1 zlib, 2 LZ4, 3 zstd) | 3 字节 | 表格式 u32(1 = V3 邻接表, 0 = V2)。五段顺序: 字符串、键、节点、属性、值, 长度加起来正好等于文件大小。
-- 字符串表: u32 桶数(本机 512), 每桶 u16 串数, 每串 u16 长度 + UTF-8; 名字按(桶号 >> 16 | 桶内序号)引用。
-- V3 表(`profile8.lsf`): 节点 16 B `[名字, 父, 兄, 首属性]`, 属性 16 B `[名字, 类型+长度, 下一属性, 值偏移]`。V2 表(`meta.lsf`): 节点 12 B `[名字, 首属性, 父]`, 属性 12 B `[名字, 类型+长度, 节点号]`, 值偏移按出现顺序累加, 属性按节点号分组链接。无属性的节点首属性为 `0xFFFFFFFF`。
-- 压缩: 字符串表/键表是裸 LZ4 块, 其余三段是 LZ4 帧(魔数 `04 22 4D 18`), 且 FLG 的 B.Indep=0 即**块间依赖**——整帧必须当一条连续流解码, 不能按块独立解。
-- 属性类型号是 BG3 的实际编号, 不是 LSLib 教科书顺序: 22/23 = NUL 结尾定长字符串, 28 = `[u32 长度][UTF-8]`, 31 = UUID(16 B, 小端混合序, 与 `uuid.UUID(bytes_le=)` 一致), 32 = Int64, 19 = Bool(1 B), 6 = Float(4 B), 4 = Int32, 5 = UInt32, 2 = Short。
+In the root `MetaData` node (the one with attributes) of `meta.lsf`, measured on this machine's Honour save:
 
-### 荣誉模式的标记(两处)
-
-`meta.lsf` 根节点 `MetaData`(带属性的那个)里, 本机荣誉存档实测:
-
-| 属性 | 值 | 含义 |
+| Attribute | Value | Meaning |
 |---|---|---|
-| `GameSessionID` | `b4375289-…` | 与存档文件夹名开头的 GUID 完全一致(同一 session) |
-| `LeaderName` | `翠丝卡娅` | 主控角色名(任何文字都能取; 取代"第一串 CJK"的启发式) |
-| `DisabledSingleSave` | `False` | 单存档约束是否已解除 |
-| `DishonorDifficultySelection` | 零 GUID | 降级后选的难度; 零表示未降级 |
-| `Difficulty` | `2` | 战术/荣誉档位 |
+| `GameSessionID` | `b4375289-…` | identical to the GUID at the start of the save folder name (same session) |
+| `LeaderName` | `翠丝卡娅` | the party leader's name (any script; replaces the first-CJK-string heuristic) |
+| `DisabledSingleSave` | `False` | whether the single-save constraint has been lifted |
+| `DishonorDifficultySelection` | zero GUID | the difficulty chosen after demotion; zero means not demoted |
+| `Difficulty` | `2` | Tactician/Honour tier |
 
-`profile8.lsf` 的 `DisabledSingleSaveSessions` 节点下, 每个子节点 `Object` 是一个 session GUID: 本机列表里是 `b0930231-…`(一局已结束的荣誉战役, 存档目录已不在), 当前局不在其中。
+Under the `DisabledSingleSaveSessions` node of `profile8.lsf`, each child node's `Object` is a session GUID. On this machine the list holds `b0930231-…` (an earlier Honour run that has ended; its save folder is gone) and the current run is not in it.
 
-**推断**(与五个社区工具及论坛实测一致, 未在本机经历团灭): 团灭后选「以自定义模式继续」, 游戏把 `DisabledSingleSave` 置真、`DishonorDifficultySelection` 设成所选难度, 并把这局 GUID 追加进档案列表; "复活"即反向操作。恢复一份团灭前的快照会连带还原存档侧标记(整个 `.lsv` 被复制回去); 档案侧的那条 GUID 工具目前不处理。
+**Inferred** (consistent with five community tools and forum reports; no wipe has happened on this machine): after a wipe, choosing "continue in Custom Mode" sets `DisabledSingleSave` to true, sets `DishonorDifficultySelection` to the chosen difficulty and appends the run's GUID to the profile list; "reviving" is the reverse. Restoring a pre-wipe snapshot restores the in-save flag along with it (the whole `.lsv` is copied back); the GUID on the profile side is currently not handled by the tool.
 
-`profile8.lsf` 在游戏每次存档时被重写(本机 mtime 比存档早 7 秒)。
+`profile8.lsf` is rewritten every time the game saves (on this machine its mtime is 7 s earlier than the save).
 
-## LZ4 块解码
+## LZ4 block decoding
 
-`lz4_decode` 实现裸 LZ4 block 格式: 每个序列以 1 字节 token 开始, 高 4 位是字面量长度、低 4 位是匹配长度减 4, 任一为 15 时后接 255 填充的变长扩展; 字面量之后是 2 字节小端回溯偏移, 匹配可重叠复制; 末尾序列只有字面量。解压结果长度不等于 `uncompressedSize` 时抛 `ValueError`。
+`lz4_decode` implements the raw LZ4 block format: each sequence starts with a 1-byte token whose high 4 bits are the literal length and whose low 4 bits are the match length minus 4; either being 15 is followed by a variable-length extension of 255-filled bytes; after the literals comes a 2-byte little-endian back-reference offset and matches may overlap; the final sequence has literals only. A result whose length differs from `uncompressedSize` raises `ValueError`.
