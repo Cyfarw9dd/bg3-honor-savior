@@ -189,19 +189,24 @@ def snap_total_mb(snap):
 
 
 def _read_json_preserving(path):
-    """读 JSON; 解析失败时把坏文件改名留证(带时间戳), 返回 None, 不静默当空"""
+    """读 JSON; 解析失败或顶层不是对象时把坏文件改名留证(带时间戳), 返回 None, 不静默当空"""
+    err = None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(obj, dict):
+            return obj
+        err = ValueError(f"顶层是 {type(obj).__name__}, 应为对象")
     except FileNotFoundError:
         return None
     except Exception as e:
-        bad = path.with_name(f"{path.name}.corrupt-{datetime.now():%Y%m%d-%H%M%S}")
-        try:
-            path.rename(bad)
-            _logs.append(f"{path.name} 解析失败({e}), 已改名保留为 {bad.name}")
-        except Exception:
-            pass
-        return None
+        err = e
+    bad = path.with_name(f"{path.name}.corrupt-{datetime.now():%Y%m%d-%H%M%S}")
+    try:
+        path.rename(bad)
+        _logs.append(f"{path.name} 解析失败({err}), 已改名保留为 {bad.name}")
+    except Exception:
+        pass
+    return None
 
 
 def notes_path(save_name):
@@ -245,10 +250,13 @@ def load_groups():
         live = None
         if name in saves:
             f = saves[name] / "HonourMode.lsv"
-            if f.exists():
-                md5, (char, level), mtime = analyze(f)
-                live = dict(char=char, level=level, mtime=mtime,
-                            size=f.stat().st_size, md5=md5)
+            try:  # 存档随时可能被游戏删掉(团灭)或正在写: 读不到就当没有现场存档
+                if f.exists():
+                    md5, (char, level), mtime = analyze(f)
+                    live = dict(char=char, level=level, mtime=mtime,
+                                size=f.stat().st_size, md5=md5)
+            except OSError:
+                live = None
         snaps = list(reversed(bk.snapshots_for(name)))  # 新的在前
         char = live["char"] if live else ""
         total, newest = 0.0, live["mtime"] if live else 0.0
@@ -258,11 +266,14 @@ def load_groups():
             except Exception:
                 pass
             f = p / "HonourMode.lsv"
-            if f.exists():
-                md5, (c, _level), mtime = analyze(f)  # 文件未变时命中缓存
-                newest = max(newest, mtime)
-                if not char:
-                    char = c
+            try:  # 快照目录可能正被守护轮转掉
+                if f.exists():
+                    md5, (c, _level), mtime = analyze(f)  # 文件未变时命中缓存
+                    newest = max(newest, mtime)
+                    if not char:
+                        char = c
+            except OSError:
+                pass
         groups.append(dict(name=name, char=char, live=live, snaps=snaps,
                            total_mb=total, newest=newest))
         if char and labels.get(name) != char:
@@ -349,6 +360,22 @@ class _RestoreWorker(QtCore.QThread):
         self.done.emit(rc)
 
 
+class _BackupWorker(QtCore.QThread):
+    """在工作线程里跑核心的立即备份(等存档稳定 ≥1.5 s + 复制), 主窗口不卡; done 带 None 或 (标题, 详情)"""
+    done = QtCore.Signal(object)
+
+    def __init__(self, ns):
+        super().__init__()
+        self._ns = ns
+
+    def run(self):
+        try:
+            bk.cmd_backup(self._ns)
+            self.done.emit(None)
+        except Exception as exc:
+            self.done.emit((f"备份时出错: {exc}", traceback.format_exc() + "\n".join(_logs)))
+
+
 class _VerifyWorker(QtCore.QThread):
     """在工作线程里跑核心的只读体检(cmd_verify), 把标准输出收集成文本发回来"""
     done = QtCore.Signal(str)
@@ -369,6 +396,8 @@ class GroupTree(QtWidgets.QTreeWidget):
     """按局分组的备份列表: 组头单击即展开/收起(点在展开箭头上由 QTreeView 自己处理, 这里不重复切换)"""
 
     def mousePressEvent(self, event):
+        if event.button() != QtCore.Qt.MouseButton.LeftButton:
+            return super().mousePressEvent(event)  # 右键/中键只交给 QTreeView, 不切换展开
         pos = event.position().toPoint()
         index = self.indexAt(pos)
         super().mousePressEvent(event)  # 先让 QTreeView 完成选中, 再切换展开
@@ -395,7 +424,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self._rebuilding = False
         self._busy = False  # 恢复进行中: 不刷新、不关窗、不退出、动作全禁用
         self._worker = None
-        self._recovery_notes = bk.recover_journal()  # 上次断电/被杀没做完的恢复, 先复原再说
+        self._recovery_notes = []
+        try:
+            self._recovery_notes = bk.recover_journal()  # 上次断电/被杀没做完的恢复, 先复原再说
+        except Exception as exc:  # 复原本身出错不能挡住 GUI 启动: 这正是最需要它的时候
+            self._recovery_notes = [f"启动时复原上次未竟的恢复出错: {exc!r}。请检查备份区的 _journal/ 目录。"]
         self._has_save = False
         self._notes = {}
         self._tip_box = None
@@ -642,7 +675,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _quit(self):
         if self._busy:
-            self._notify("恢复正在进行, 完成后再退出")
+            self._notify("操作正在进行, 完成后再退出")
             return
         QtWidgets.QApplication.instance().quit()
 
@@ -672,7 +705,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def showEvent(self, event):
         super().showEvent(event)
-        self.refresh()  # 首次 refresh 在显示之前, 显示时才知道真实倍率; 从托盘回来也要拿新数据
+        if not self._busy:  # 操作进行中不重建树(只读也无谓, 还会打断状态)
+            self.refresh()  # 首次 refresh 在显示之前, 显示时才知道真实倍率; 从托盘回来也要拿新数据
         if self._recovery_notes:  # 启动时复原了上次未竟的恢复, 告知用户
             notes, self._recovery_notes = self._recovery_notes, []
             box = QtWidgets.QMessageBox(self)
@@ -685,14 +719,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def event(self, e):
         if e.type() == QtCore.QEvent.Type.DevicePixelRatioChange:
-            QtCore.QTimer.singleShot(0, self.refresh)  # 拖到不同倍率的屏幕后整表重画; 延后避免事件处理中重入
+            QtCore.QTimer.singleShot(0, lambda: not self._busy and self.refresh())  # 拖到不同倍率的屏幕后整表重画; 延后避免重入
         elif e.type() == QtCore.QEvent.Type.WindowActivate:
             self._auto_refresh()  # 切回窗口就刷新, 不用按 F5
         return super().event(e)
 
     def closeEvent(self, event):
         if self._busy:
-            self._notify("恢复正在进行, 完成后再关窗口")
+            self._notify("操作正在进行, 完成后再关窗口")
             event.ignore()
             return
         self._save_state()  # 关窗收进托盘时不经过 aboutToQuit, 几何要在这里存
@@ -711,8 +745,34 @@ class MainWindow(QtWidgets.QMainWindow):
         self.groups, self._has_save = load_groups()
         self.live_by_name = {g["name"]: g["live"] for g in self.groups if g["live"]}
         tree = self.tree
-        self._rebuilding = True  # 重建期间程序设的展开/收起不记作用户偏好
         tree.setUpdatesEnabled(False)
+        tree.blockSignals(True)  # 重建期间的 currentItemChanged 不进 _on_select, 否则会清掉正在输入的备注
+        self._rebuilding = True  # 重建期间程序设的展开/收起不记作用户偏好
+        try:
+            self._rebuild(select_newest, old_snap, old_group)
+        except Exception as exc:
+            self._notify(f"刷新出错: {exc!r}; 下次自动刷新会重试")
+        finally:
+            tree.blockSignals(False)
+            self._rebuilding = False
+            tree.setUpdatesEnabled(True)
+        # 同一份重选时不发选择信号, 详情要在这里无条件刷新; 备注框只在选中的仍是刷新前那一份时才保留
+        keep_note = old_snap is not None and self.current_snapshot() == old_snap
+        self._on_select(keep_note=keep_note)
+        self._refresh_status()
+        if self._has_save:
+            self.ph_text.setText("点击“立即备份”保存当前的荣誉模式存档。")
+            self.ph_btn.setText("立即备份")
+            self.ph_btn.setIcon(QtGui.QIcon.fromTheme("backup"))
+        else:
+            self.ph_text.setText("未找到荣誉模式存档。启动游戏并开始荣誉模式后，点“刷新”重新检测。")
+            self.ph_btn.setText("刷新")
+            self.ph_btn.setIcon(QtGui.QIcon.fromTheme("view-refresh"))
+        self.stack.setCurrentIndex(0 if self.rows else 1)
+
+    def _rebuild(self, select_newest, old_snap, old_group):
+        """refresh 的主体: 清树重建; 由 refresh 负责屏蔽信号、异常兜底与状态复位"""
+        tree = self.tree
         tree.clear()
         self.rows, self._total_mb, self._notes_by_name = [], 0.0, {}
         for g in self.groups:
@@ -785,27 +845,14 @@ class MainWindow(QtWidgets.QMainWindow):
             if target is None:  # 刷新前选中的那份已不在(如移到回收站): 回到最新一局的最新一份
                 target = self._find_item((newest["name"], newest["snaps"][0])) if newest["snaps"] else None
         if target is not None:
-            if target.parent() is not None and not target.parent().isExpanded():
-                target.parent().setExpanded(True)
-                self._expanded[target.parent().data(COL_WHEN, QtCore.Qt.ItemDataRole.UserRole)[1]] = True
             tree.setCurrentItem(target)
-            tree.scrollToItem(target)
-        self._rebuilding = False
-        tree.setUpdatesEnabled(True)
-        # 同一份重选时不发选择信号, 详情要在这里无条件刷新; 备注框只在选中的仍是刷新前那一份时才保留
-        keep_note = old_snap is not None and self.current_snapshot() == old_snap
-        self._on_select(keep_note=keep_note)
-        self._refresh_status()
-        if self._has_save:
-            self.ph_text.setText("点击“立即备份”保存当前的荣誉模式存档。")
-            self.ph_btn.setText("立即备份")
-            self.ph_btn.setIcon(QtGui.QIcon.fromTheme("backup"))
-        else:
-            self.ph_text.setText("未找到荣誉模式存档。启动游戏并开始荣誉模式后，点“刷新”重新检测。")
-            self.ph_btn.setText("刷新")
-            self.ph_btn.setIcon(QtGui.QIcon.fromTheme("view-refresh"))
-        self.stack.setCurrentIndex(0 if self.rows else 1)
-
+            parent = target.parent()
+            if parent is not None:
+                # setCurrentItem 会自动展开父组: 按用户记住的偏好复位, 不为了显示选中项而展开用户收起的组
+                parent.setExpanded(self._expanded.get(
+                    parent.data(COL_WHEN, QtCore.Qt.ItemDataRole.UserRole)[1], parent.isExpanded()))
+            if parent is None or parent.isExpanded():
+                tree.scrollToItem(target)
     def _find_item(self, key):
         """按身份找树项: (存档名, 快照路径) 找备份行, (存档名, None) 找组头; 找不到返回 None"""
         name, snap = key
@@ -974,6 +1021,8 @@ class MainWindow(QtWidgets.QMainWindow):
     # ---------- 操作 ----------
 
     def do_backup(self):
+        if self._busy:
+            return
         _logs.clear()
         scope = self.current_snapshot() or self.current_group()  # 选了备份行/组头只备份那一局, 没选则备份全部
         scope = scope[0] if isinstance(scope, tuple) else scope
@@ -983,20 +1032,25 @@ class MainWindow(QtWidgets.QMainWindow):
         if not bk.honour_saves():
             show_failure(self, "立即备份", "没有找到荣誉模式存档, 没有可备份的内容。")
             return
-        before = {p for s in bk.honour_saves() for p in bk.snapshots_for(s.name)}
+        self._backup_ctx = (scope, {p for s in bk.honour_saves() for p in bk.snapshots_for(s.name)})
+        self._busy = True
+        self._update_actions()
         self.statusBar().showMessage("正在备份(等待存档稳定)…")
-        error = None
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
-        try:
-            bk.cmd_backup(Namespace(save=scope))
-        except Exception as exc:
-            error = (f"备份时出错: {exc}", traceback.format_exc() + "\n".join(_logs))
-        finally:
-            QtWidgets.QApplication.restoreOverrideCursor()
+        self._worker = _BackupWorker(Namespace(save=scope))
+        self._worker.done.connect(self._backup_done)
+        self._worker.finished.connect(self._thread_finished)
+        self._worker.start()
+
+    def _backup_done(self, error):
+        """备份线程收尾: error 为 None 或 (标题, 详情)"""
+        QtWidgets.QApplication.restoreOverrideCursor()
+        self.statusBar().clearMessage()
+        self._busy = False
         if error is not None:
             show_failure(self, "立即备份", *error)
             return
-        self.statusBar().clearMessage()
+        scope, before = self._backup_ctx
         self.refresh(select_newest=scope or True)
         # cmd_backup 的返回值不可靠(快照超时放弃时仍返回 0), 以快照目录的前后差判断成败
         if {p for _, p in self.rows} - before:
@@ -1013,7 +1067,6 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             show_failure(self, "立即备份",
                          "没有生成新的备份。" + (_logs[-1] if _logs else ""))
-
 
     def do_restore(self):
         snap = self.current_snapshot()
@@ -1035,7 +1088,7 @@ class MainWindow(QtWidgets.QMainWindow):
                  if name in self.live_by_name else
                  "现场没有这一局的荣誉存档, 会用这份备份重建存档文件夹, 恢复后逐文件校验。"]
         if steam_cloud_syncing(name):
-            lines.append("检测到 Steam 云同步正在同步这局存档: 恢复后若 Steam 弹出冲突对话框, 请选择本地文件。")
+            lines.append("Steam Cloud 在追踪这局存档: 恢复后下次启动游戏会上传, 若 Steam 弹出冲突对话框请选择本地文件; 团灭后恢复建议先离线进游戏做一次新保存再联网。")
         box.setInformativeText(" ".join(lines))
         if not self._confirm(box, "恢复", "document-revert"):
             return
@@ -1044,8 +1097,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_actions()
         self.statusBar().showMessage("正在恢复(复制 + 校验 + 原子替换)…")
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
-        self._worker = _RestoreWorker(Namespace(id=None, num=idx[0], dry_run=False, save=name))
+        self._worker = _RestoreWorker(Namespace(id=None, num=idx[0], dry_run=False, save=name, snap=snap.name))  # 按目录名, 不靠序号
         self._worker.done.connect(self._restore_done)
+        self._worker.finished.connect(self._thread_finished)  # 线程真正结束后才放手, 否则 QThread 可能在运行中被回收
         self._worker.start()
 
     def _restore_done(self, rc):
@@ -1053,7 +1107,6 @@ class MainWindow(QtWidgets.QMainWindow):
         QtWidgets.QApplication.restoreOverrideCursor()
         self.statusBar().clearMessage()
         self._busy = False
-        self._worker = None
         self.refresh()  # 动作启用状态随刷新恢复
         if rc == 0:
             self._notify("若游戏里的存档列表没有刷新, 重启一次游戏", 10000)
@@ -1079,7 +1132,9 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         name, snap = snap
         g = next((x for x in self.groups if x["name"] == name), None)
-        if name not in self.live_by_name and len(bk.snapshots_for(name)) <= 1:
+        live_now = any(s.name == name for s in bk.honour_saves())  # 实时看盘, 不信 15 秒前的缓存
+        valid = [p for p in bk.snapshots_for(name) if (p / "HonourMode.lsv").exists()]  # 杂项目录不算备份
+        if not live_now and len(valid) <= 1:
             show_failure(self, "移到回收站",
                          f"这是「{group_label(name, g['char'] if g else '')}」仅存的一份备份, 而且这一局已经没有现场存档——"
                          "删掉它就再也回不来了。不允许删除。")
@@ -1110,13 +1165,16 @@ class MainWindow(QtWidgets.QMainWindow):
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
         self._worker = _VerifyWorker()
         self._worker.done.connect(self._verify_done)
+        self._worker.finished.connect(self._thread_finished)
         self._worker.start()
+
+    def _thread_finished(self):
+        self._worker = None  # finished 之后引用才能放手
 
     def _verify_done(self, text):
         QtWidgets.QApplication.restoreOverrideCursor()
         self.statusBar().clearMessage()
         self._busy = False
-        self._worker = None
         self._update_actions()
         box = QtWidgets.QMessageBox(self)
         box.setWindowTitle("备份体检")
@@ -1144,6 +1202,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
 
 def main():
+    if os.geteuid() == 0:  # root 会在游戏存档目录与备份区留下 root 属主文件, 游戏和守护都写不了
+        QtWidgets.QApplication(sys.argv)
+        QtWidgets.QMessageBox.critical(None, "荣誉救星", "不要以 root 运行本程序: 会在游戏存档目录和备份区留下 root 文件。")
+        return
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName("bg3-honor-savior")
     # Qt 在平台层(xcb 的 _NET_WM_NAME、wayland 的 xdg_toplevel.title)把显示名以 " — <显示名>" 追加到
