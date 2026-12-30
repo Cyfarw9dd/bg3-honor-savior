@@ -18,6 +18,7 @@
   - watch 模式下发现存档消失(团灭删档)或自动快照失败时发系统通知(notify-send)
 """
 import argparse
+import json
 import shutil
 import subprocess
 import sys
@@ -146,6 +147,17 @@ def backup_save_names() -> list[str]:
                   if d.is_dir() and not d.name.startswith("_"))
 
 
+def save_label(save_name: str) -> str:
+    """存档的可读名: GUI 写在备份区 _labels.json 里的主控角色名, 没有就用存档名前 8 位"""
+    try:
+        label = json.loads((BACKUP_ROOT / "_labels.json").read_text(encoding="utf-8")).get(save_name)
+        if label:
+            return label
+    except Exception:
+        pass
+    return save_name[:8]
+
+
 def prune(save_name: str) -> int:
     """按时间保留最新 KEEP 份, 返回删除数量"""
     snaps = snapshots_for(save_name)
@@ -159,6 +171,12 @@ def prune(save_name: str) -> int:
 
 def cmd_backup(args):
     saves = honour_saves()
+    only = getattr(args, "save", None)  # GUI 选了某一局时只备份它; 不指定则备份全部
+    if only:
+        saves = [s for s in saves if s.name == only]
+        if not saves:
+            log(f"未找到荣誉模式存档 {only}")
+            return 1
     if not saves:
         log("未找到荣誉模式存档(*__HonourMode)")
         return 1
@@ -180,8 +198,9 @@ def cmd_watch(args):
                 latest = snaps[-1].name if snaps else "无"
                 log(f"⚠⚠⚠ 存档 {name} 已消失(团灭删档或手动删除)! "
                     f"最近备份: {latest} — 用 restore 命令恢复")
-                if not notify("荣誉模式存档已消失",
-                              f"最近备份: {latest}。团灭或手动删除都会这样; "
+                label = save_label(name)
+                if not notify(f"{label} 的荣誉存档已消失",
+                             f"最近备份: {latest}。团灭或手动删除都会这样; "
                               f"退出游戏后打开「荣誉救星」即可恢复。"):
                     log("提示: 未安装 notify-send, 无法发系统通知")
             existed = names
@@ -189,8 +208,8 @@ def cmd_watch(args):
                 sig = folder_signature(s)
                 if s.name in last_sig and sig != last_sig[s.name]:
                     if snapshot(s, "自动") is None:
-                        notify("自动备份失败",
-                               f"存档 {s.name} 持续写入超过 30 秒, 本次快照已放弃; "
+                        notify(f"{save_label(s.name)} 的自动备份失败",
+                              f"存档 {s.name} 持续写入超过 30 秒, 本次快照已放弃; "
                                f"下一轮检测到变化会再试。")
                 last_sig[s.name] = sig
         except FileNotFoundError:
@@ -206,9 +225,7 @@ def cmd_list(args):
         f = s / 'HonourMode.lsv'
         if f.exists():
             live_md5[s.name] = hashlib.md5(f.read_bytes()).hexdigest()
-    save_names = [s.name for s in saves] or [
-        d.name for d in BACKUP_ROOT.iterdir() if d.is_dir()
-    ] if BACKUP_ROOT.is_dir() else []
+    save_names = [s.name for s in saves] or backup_save_names()
     if not save_names:
         print("没有存档也没有备份")
         return 1
@@ -327,7 +344,8 @@ def cmd_status(args):
 def main():
     ap = argparse.ArgumentParser(description="BG3 荣誉模式存档备份工具")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("backup", help="手动立即备份")
+    b = sub.add_parser("backup", help="手动立即备份")
+    b.add_argument('--save', metavar='存档名', default=None, help='只备份这一个存档(默认全部)')
     w = sub.add_parser("watch", help="守护模式, 自动备份")
     w.add_argument("-i", "--interval", type=int, default=5, help="轮询间隔秒数(默认5)")
     sub.add_parser("list", help="列出备份")
