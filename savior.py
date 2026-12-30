@@ -767,16 +767,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if not idx:
             show_failure(self, "恢复备份", "备份索引异常, 请刷新后重试")
             return
-        # 核心只按 saves[0](没有存档时按备份区目录名排序的最后一个)决定写到哪个存档文件夹,
-        # GUI 只传相对序号; 目标与所选备份不一致时不进入确认框
-        saves = bk.honour_saves()
-        target = saves[0].name if saves else (
-            sorted(d.name for d in bk.BACKUP_ROOT.iterdir() if d.is_dir())[-1]
-            if bk.BACKUP_ROOT.is_dir() else None)
-        if target != name:
-            show_failure(self, "恢复备份",
-                         f"所选备份属于存档 {name}, 但恢复只会写入存档 {target}; 已取消, 没有改动任何文件。")
-            return
+        # 目标存档名随所选备份显式传给核心, 不再依赖核心按现场/备份区推断(团灭后 _replaced 会混进候选)
         box = QtWidgets.QMessageBox(self)
         box.setIcon(QtWidgets.QMessageBox.Icon.Warning)  # 即将覆盖现场存档
         box.setWindowTitle("恢复备份")
@@ -792,7 +783,7 @@ class MainWindow(QtWidgets.QMainWindow):
         rc = 1
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
         try:
-            rc = bk.cmd_restore(Namespace(id=None, num=idx[0], dry_run=False))
+            rc = bk.cmd_restore(Namespace(id=None, num=idx[0], dry_run=False, save=name))
         except Exception as exc:
             error = (f"恢复时出错: {exc}", traceback.format_exc() + "\n".join(_logs))
         finally:

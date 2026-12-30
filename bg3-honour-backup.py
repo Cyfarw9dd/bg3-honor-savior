@@ -6,7 +6,7 @@
   bg3-honour-backup.py backup                # 手动立即备份一次
   bg3-honour-backup.py watch [-i 秒]         # 守护模式: 监控存档变化, 稳定后自动快照
   bg3-honour-backup.py list                  # 列出所有备份
-  bg3-honour-backup.py restore [--id N] [--dry-run]   # 恢复备份(需游戏已退出)
+  bg3-honour-backup.py restore [N] [--id N] [--save 存档名] [--dry-run]   # 恢复备份(需游戏已退出)
   bg3-honour-backup.py prune                 # 立即执行轮转清理
   bg3-honour-backup.py delete --id N         # 删除指定备份
 
@@ -101,6 +101,14 @@ def snapshots_for(save_name: str) -> list[Path]:
     return sorted(p for p in d.iterdir() if p.is_dir() and not p.name.endswith(".tmp"))
 
 
+def backup_save_names() -> list[str]:
+    """备份区里的存档名(按名排序); _ 开头的是附属目录(_replaced 等)不是快照, 排除"""
+    if not BACKUP_ROOT.is_dir():
+        return []
+    return sorted(d.name for d in BACKUP_ROOT.iterdir()
+                  if d.is_dir() and not d.name.startswith("_"))
+
+
 def prune(save_name: str) -> int:
     """按时间保留最新 KEEP 份, 返回删除数量"""
     snaps = snapshots_for(save_name)
@@ -176,18 +184,29 @@ def cmd_list(args):
 
 def cmd_restore(args):
     saves = honour_saves()
-    if not saves:
-        log("未找到荣誉模式存档文件夹(团灭后被删也正常), 将从备份重建")
-        target_name = None
+    chosen = getattr(args, "save", None)
+    if chosen:
+        # GUI 把所选备份所属的存档名显式传进来; 指定了就写回它, 现场有没有这个存档都一样
+        if chosen.startswith("_"):
+            log(f"{chosen} 不是存档名(_ 开头的是备份区附属目录)")
+            return 1
+        target_name = chosen
+    elif len(saves) == 1:
+        target_name = saves[0].name
+    elif saves:
+        log(f"有多个荣誉模式存档({', '.join(s.name for s in saves)}), "
+            f"请用 --save 指定要恢复到哪一个")
+        return 1
     else:
-        target = saves[0]
-        target_name = target.name
-    if target_name is None:
-        cands = sorted(d.name for d in BACKUP_ROOT.iterdir() if d.is_dir()) if BACKUP_ROOT.is_dir() else []
+        log("未找到荣誉模式存档文件夹(团灭后被删也正常), 将从备份重建")
+        cands = backup_save_names()
         if not cands:
             log("备份区为空, 无从恢复")
             return 1
-        target_name = cands[-1]
+        if len(cands) > 1:
+            log(f"备份区有多个存档({', '.join(cands)}), 请用 --save 指定要恢复到哪一个")
+            return 1
+        target_name = cands[0]
         log(f"存档不存在, 选用备份对应的存档名: {target_name}")
     snaps = snapshots_for(target_name)
     if not snaps:
@@ -230,13 +249,12 @@ def cmd_delete(args):
     if args.id is None:
         log("delete 需要 --id")
         return 1
-    for d in (BACKUP_ROOT.iterdir() if BACKUP_ROOT.is_dir() else []):
-        if d.is_dir():
-            snaps = snapshots_for(d.name)
-            if 1 <= args.id <= len(snaps):
-                shutil.rmtree(snaps[args.id - 1])
-                log(f"已删除 {d.name}/{snaps[args.id - 1].name}")
-                return 0
+    for name in backup_save_names():
+        snaps = snapshots_for(name)
+        if 1 <= args.id <= len(snaps):
+            shutil.rmtree(snaps[args.id - 1])
+            log(f"已删除 {name}/{snaps[args.id - 1].name}")
+            return 0
     log(f"--id {args.id} 未找到")
     return 1
 
@@ -273,6 +291,8 @@ def main():
     r.add_argument('num', type=int, nargs='?', default=None,
                    help='备份编号(见list), 不带编号恢复最新')
     r.add_argument('--id', type=int, default=None, help='同上, --id 3 等价于 3')
+    r.add_argument('--save', metavar='存档名', default=None,
+                   help='写回哪个存档文件夹(*__HonourMode); 不指定时现场或备份区只有一个存档才自动选')
     r.add_argument('--dry-run', action='store_true', help='只演示不实际执行')
     sub.add_parser("prune", help="清理超额旧备份")
     d = sub.add_parser("delete", help="删除指定备份")
