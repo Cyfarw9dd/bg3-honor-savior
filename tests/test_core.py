@@ -14,7 +14,10 @@ import threading
 import time
 import unittest
 from argparse import Namespace
-from datetime import datetime
+from datetime import datetime, timedelta
+import io
+import contextlib
+import struct
 from pathlib import Path
 
 CORE = Path(__file__).resolve().parent.parent / "bg3-honour-backup.py"
@@ -37,7 +40,7 @@ class _FakeDT(datetime):
     @classmethod
     def now(cls, tz=None):
         _FakeDT._n += 1
-        return datetime(2026, 1, 1, 0, 0, _FakeDT._n)
+        return datetime(2026, 1, 1) + timedelta(seconds=_FakeDT._n)  # 按秒累加, 不受 59 秒上限影响
 
 
 class CoreCase(unittest.TestCase):
@@ -246,6 +249,243 @@ class CoreCase(unittest.TestCase):
         self.assertTrue(any("已消失" in n for n in self.notes), f"解锁后仍缺失要补报警; alive={th.is_alive()} logs={self.logs[-4:]}")
         self.assertTrue(th.is_alive())
 
+    def test_dedupe_thumb_update_keeps_manifest_consistent(self):
+        bk, d = self.bk, self.live(b"SAME", b"W1")
+        snap = bk.snapshot(d, "t")
+        time.sleep(1.1)
+        self.live(b"SAME", b"W2")
+        self.assertEqual(bk.snapshot(d, "t"), snap, "内容相同应去重")
+        self.assertEqual((snap / "HonourMode.WebP").read_bytes(), b"W2")
+        self.assertIsNone(bk.verify_snapshot(snap), "替换截图后清单必须同步, 否则 verify/恢复预检误判")
+        self.live(b"LIVE")
+        self.assertEqual(bk.cmd_restore(self.ns(1)), 0)
+        self.assertEqual(self.live_body(), b"SAME")
+
+    def test_concurrent_snapshot_same_second_lands_exactly_one(self):
+        bk, d = self.bk, self.live(b"AAA")
+        class Frozen(datetime):  # 两个调用落在同一秒
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 1, 1, 0, 0, 0)
+        bk.datetime = Frozen
+        real = bk.shutil.copytree
+        def slow(src, dst, **k):
+            real(src, dst, **k)
+            time.sleep(0.25)
+        bk.shutil.copytree = slow
+        results = []
+        th = threading.Thread(target=lambda: results.append(bk.snapshot(d, "t")))
+        th.start()
+        time.sleep(0.05)
+        results.append(bk.snapshot(d, "t"))
+        th.join()
+        bk.shutil.copytree = real
+        snaps = bk.snapshots_for(SAVE)
+        self.assertEqual(len(snaps), 1, results)
+        self.assertTrue(all(r is not None for r in results), "同秒撞车双方都应拿到结果(自己落的或对方落的)")
+        self.assertIsNone(bk.verify_snapshot(snaps[0]))
+        self.assertEqual(list(self.B.glob("*/*.tmp")) + list(self.B.glob("*/*/*.tmp")), [])
+
+    @staticmethod
+    def _lsv(part=0, off2=0, method=3, trailing=0):
+        def literals(data):
+            n = len(data)
+            if n < 15:
+                out = bytearray([n << 4])
+            else:
+                out = bytearray([0xF0]); m = n - 15
+                while m >= 255:
+                    out.append(255); m -= 255
+                out.append(m)
+            return bytes(out) + data
+        block_data = b"\x28\xb5\x2f\xfd" + b"\0" * 20
+        toc = b"HonourMode.lsv\0".ljust(256, b"\0") + struct.pack("<IHBBII", 40, off2, part, 0x20 | method, len(block_data), 100)
+        block = literals(toc)
+        header = b"LSPK" + struct.pack("<IQI", 18, 40 + len(block_data), 8 + len(block)) + b"\0" * 18 + struct.pack("<H", 1)
+        assert len(header) == 40
+        return header + block_data + struct.pack("<II", 1, len(block)) + block + b"\0" * trailing
+
+    def test_verify_lsv_rejects_malformed_without_raising(self):
+        bki = _load("bki_mal", INSPECTOR)
+        class P:
+            def __init__(self, b):
+                self.b = b
+            def read_bytes(self):
+                return self.b
+        good = self._lsv()
+        self.assertIsNone(bki.verify_lsv(P(good)), "手工构造的最小合法包应通过")
+        cases = {"part": self._lsv(part=1), "off2": self._lsv(off2=1), "method": self._lsv(method=9),
+                 "trailing": self._lsv(trailing=5), "cut": good[:-10]}
+        for k, data in cases.items():
+            msg = bki.verify_lsv(P(data))
+            self.assertIsInstance(msg, str, k)
+        idx = b"LSPK" + struct.pack("<IQI", 18, 40, 11) + b"\0" * 18 + struct.pack("<H", 1) + struct.pack("<II", 1, 3) + bytes([0x10, 0x41, 0x42])
+        self.assertIsInstance(bki.verify_lsv(P(idx)), str, "截断的 LZ4 块要变成原因字符串而不是 IndexError")
+
+    def test_snapshot_survives_checker_exception(self):
+        bk, d = self.bk, self.live(b"AAA")
+        def boom(p):
+            raise IndexError("校验器 bug")
+        bk._VERIFY_LSV = boom
+        self.assertIsNone(bk.snapshot(d, "t"))
+        self.assertEqual(list(self.B.glob("*/*.tmp")) + list(self.B.glob("*/*/*.tmp")), [], "校验器异常也不能留残骸")
+
+    def test_recover_journal_respects_live_foreign_lock(self):
+        bk, d = self.bk, self.live(b"AAA")
+        bk.snapshot(d, "t")
+        self.live(b"LIVE")
+        bk._FAULT["at"] = "after_exchange"
+        with self.assertRaises(bk._Crash):
+            bk.cmd_restore(self.ns(1))
+        (self.B / "_restore.lock").write_text(json.dumps({"save": SAVE, "pid": 1, "since": "2026-01-01T00:00:00"}))
+        self.assertEqual(bk.recover_journal(), [], "别人的恢复还在进行, 不能碰它的日志")
+        self.assertEqual(self.journal()["phase"], "placing")
+        (self.B / "_restore.lock").unlink()
+        notes = bk.recover_journal()
+        self.assertEqual(self.journal()["phase"], "done")
+        self.assertTrue(any("已自动完成" in n for n in notes))
+
+    def test_lock_not_leaked_when_journal_write_fails(self):
+        bk, d = self.bk, self.live(b"AAA")
+        bk.snapshot(d, "t")
+        self.live(b"LIVE")
+        real = bk.write_journal
+        def boom(stamp, data):
+            raise OSError(28, "No space left on device")
+        bk.write_journal = boom
+        try:
+            with self.assertRaises(OSError):
+                bk.cmd_restore(self.ns(1))
+        finally:
+            bk.write_journal = real
+        self.assertFalse((self.B / "_restore.lock").exists(), "日志写失败也必须摘锁")
+        self.assertEqual(self.live_body(), b"LIVE")
+
+    def test_watch_first_sight_snapshots_changed_save(self):
+        bk, d = self.bk, self.live(b"AAA")
+        bk.snapshot(d, "t")
+        self.live(b"BBB")
+        th = threading.Thread(target=bk.cmd_watch, args=(Namespace(interval=0.1),), daemon=True)
+        th.start()
+        time.sleep(0.6)
+        bodies = sorted((p / "HonourMode.lsv").read_bytes() for p in bk.snapshots_for(SAVE))
+        self.assertEqual(bodies, [b"AAA", b"BBB"], "守护停机期间的变化要在启动时补拍")
+
+    def test_watch_isolates_per_save_errors_and_logs_once(self):
+        bk = self.bk
+        self.live(b"AAA")
+        d2 = self.saves / "b__HonourMode"
+        d2.mkdir(); (d2 / "HonourMode.lsv").write_bytes(b"X"); (d2 / "HonourMode.WebP").write_bytes(b"W")
+        real = bk.folder_signature
+        def flaky(p):
+            if p.name == SAVE:
+                raise PermissionError("injected")
+            return real(p)
+        bk.folder_signature = flaky
+        th = threading.Thread(target=bk.cmd_watch, args=(Namespace(interval=0.05),), daemon=True)
+        th.start()
+        time.sleep(0.3)
+        (d2 / "HonourMode.lsv").write_bytes(b"Y")
+        time.sleep(0.5)
+        bk.folder_signature = real
+        self.assertTrue(th.is_alive())
+        self.assertEqual(sorted((p / "HonourMode.lsv").read_bytes() for p in bk.snapshots_for("b__HonourMode")), [b"X", b"Y"], "另一局必须正常补拍")
+        errs = [l for l in self.logs if "自动快照异常" in l]
+        self.assertLessEqual(len(errs), 2, f"同一问题不能每轮记一条: {errs[:3]}")
+        self.assertLessEqual(len(self.notes), 1, "同一问题只能通知一次")
+
+    def test_cleanup_skips_staging_of_active_journal(self):
+        bk, d = self.bk, self.live(b"AAA")
+        bk.snapshot(d, "t")
+        self.live(b"LIVE")
+        bk._FAULT["at"] = "after_exchange"
+        with self.assertRaises(bk._Crash):
+            bk.cmd_restore(self.ns(1))
+        staging_parent = next((self.B / "_staging").iterdir())
+        os.utime(staging_parent, (time.time() - 7200,) * 2)
+        self.assertEqual(bk.cleanup_stale_tmp(), 0, "未完结日志引用的暂存(里面有旧现场存档)不能当残留删")
+        notes = bk.recover_journal()
+        self.assertEqual(self.bodies("_replaced"), [b"LIVE"])
+        self.assertTrue(any("已自动完成" in n for n in notes))
+
+    def test_prune_replaced_protects_latest_on_clock_rollback(self):
+        bk = self.bk
+        rep = self.B / "_replaced"
+        for i in range(20):
+            (rep / f"2026-07-01-{i:06d}").mkdir(parents=True)
+        stamp = "2026-01-01-000000-000000"
+        (rep / stamp).mkdir()
+        bk.prune_replaced(protect=stamp)
+        self.assertTrue((rep / stamp).exists(), "刚替换下来的现场不能因时钟回拨被当旧货删")
+
+    def test_clear_dest_preserves_unknown_content(self):
+        bk, d = self.bk, self.live(b"AAA")
+        bk.snapshot(d, "t")
+        self.live(b"LIVE")
+        bk._FAULT["at"] = "after_place"
+        with self.assertRaises(bk._Crash):
+            bk.cmd_restore(self.ns(1))
+        for f in d.iterdir():
+            f.unlink()
+        (d / "HonourMode.lsv").write_bytes(b"GAME-NEW")  # 崩溃后游戏往现场写了新东西
+        notes = bk.recover_journal()
+        self.assertEqual(self.live_body(), b"LIVE")
+        aside = list((self.B / "_replaced").glob("*/*-prerollback"))
+        self.assertEqual(len(aside), 1)
+        self.assertEqual((aside[0] / "HonourMode.lsv").read_bytes(), b"GAME-NEW", "内容未知的现场目录只能挪走留证, 不能删")
+        self.assertEqual(self.journal()["phase"], "rolled_back")
+
+    def test_rollback_keeps_dest_when_old_copy_missing(self):
+        bk, d = self.bk, self.live(b"AAA")
+        bk.snapshot(d, "t")
+        self.live(b"LIVE")
+        calls, orig = [0], bk.verify_tree
+        def vt(root, manifest):  # 第 3 次起全部"不一致": 复核失败且连旧档也认不出来
+            calls[0] += 1
+            return "注入不一致" if calls[0] >= 3 else orig(root, manifest)
+        bk.verify_tree = vt
+        try:
+            self.assertEqual(bk.cmd_restore(self.ns(1)), 1)
+        finally:
+            bk.verify_tree = orig
+        self.assertIsNotNone(self.live_body(), "旧档找不到时绝不能把现场路径清空")
+        self.assertEqual(self.journal()["phase"], "incomplete")
+        self.assertTrue(any("恢复失败" in n for n in self.notes))
+
+    def test_corrupt_manifest_reported_not_backfilled(self):
+        bk, d = self.bk, self.live(b"AAA")
+        snap = bk.snapshot(d, "t")
+        (snap / "_manifest.json").write_text("{truncated")
+        self.assertIn("清单损坏", bk.verify_snapshot(snap))
+        self.live(b"LIVE")
+        self.assertEqual(bk.cmd_restore(self.ns(1)), 1)
+        self.assertEqual(self.live_body(), b"LIVE")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = bk.cmd_verify(Namespace(save=None, write_manifests=True))
+        self.assertEqual(rc, 1)
+        self.assertNotIn("补写清单", buf.getvalue())
+        self.assertEqual((snap / "_manifest.json").read_text(), "{truncated", "损坏的清单不能被静默覆盖")
+
+    def test_root_guard_covers_delete_verify_write_and_recover(self):
+        bk, d = self.bk, self.live(b"AAA")
+        snap = bk.snapshot(d, "t")
+        real = os.geteuid
+        os.geteuid = lambda: 0
+        try:
+            self.assertEqual(bk.cmd_delete(Namespace(id=1)), 1)
+            self.assertTrue(snap.exists())
+            (snap / "_manifest.json").unlink()
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(bk.cmd_verify(Namespace(save=None, write_manifests=True)), 1)
+            self.assertFalse((snap / "_manifest.json").exists())
+            self.assertEqual(bk.prune_replaced(), 0)
+            (snap / "_manifest.json").write_text("{}")
+            self.assertEqual(bk.recover_journal()[0][:9], "以 root 运行")
+        finally:
+            os.geteuid = real
+
     # 维护
     def test_prune_replaced_and_stale_tmp(self):
         bk = self.bk
@@ -296,7 +536,7 @@ class LsvStructureCase(unittest.TestCase):
                 return self.b
         self.assertIn("过短", self.bki.verify_lsv(P(b"\x00" * 20)))
         self.assertIn("签名", self.bki.verify_lsv(P(b"XSPK" + data[4:])))
-        self.assertIn("超出", self.bki.verify_lsv(P(data[: len(data) // 2])))
+        self.assertRegex(self.bki.verify_lsv(P(data[: len(data) // 2])), "超出|不合法|不自洽")
 
 
 if __name__ == "__main__":
