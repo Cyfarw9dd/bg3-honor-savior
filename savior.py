@@ -7,6 +7,7 @@
   - 详情面板: 大缩略图 / 角色 / 地点 / md5 一致性 / 每备份备注(_notes.json)
   - 立即备份 / 恢复(含游戏运行拦截与 _replaced 回收站安全确认) / 移到回收站 / 刷新
   - 托盘常驻: 关窗收进托盘, 托盘菜单退出
+  - 回到前台(从托盘点回、切窗口)自动刷新, 显示期间每 15 秒刷新一次
   - 修复 TUI 的已知缺口: 存档被团灭删除后仍列出备份, 可直接恢复重建
 
 运行: python3 savior.py   (或 chmod +x 后 ./savior.py)
@@ -33,6 +34,8 @@ from compression import zstd as _zstd
 # (plasma-integration 带来: Breeze 控件样式 + 系统配色方案/字体/图标, 且跟随
 #  Plasma 主题切换实时更新; setdefault 不覆盖已有值, 如 qt6ct 用户不受影响)
 os.environ.setdefault("QT_QPA_PLATFORMTHEME", "kde")
+
+REFRESH_MS = 15000  # 窗口显示期间的自动刷新间隔: 列表与状态栏(游戏/守护状态)跟上现场
 
 
 # ---------- 复用核心(与 TUI 同款加载方式) ----------
@@ -295,6 +298,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_show_sb.setChecked(_settings().value("ui/statusbar", True, type=bool))
         self.refresh(select_newest=True)
         QtWidgets.QApplication.instance().aboutToQuit.connect(self._save_state)
+        self._timer = QtCore.QTimer(self)
+        self._timer.setInterval(REFRESH_MS)
+        self._timer.timeout.connect(self._auto_refresh)
+        self._timer.start()
 
     # ---------- UI 构建 ----------
 
@@ -526,6 +533,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.show()
         self.raise_()
         self.activateWindow()
+        self._auto_refresh()  # 窗口本就可见(最小化/被遮挡)时 show() 不触发 showEvent
+
+    def _auto_refresh(self):
+        """显示中且没有模态对话框时刷新; 操作进行中事件循环被阻塞, 定时器不会插进来"""
+        if (self.isVisible() and not self.isMinimized()
+                and QtWidgets.QApplication.activeModalWidget() is None):
+            self.refresh()
 
     def _save_state(self):
         st = _settings()
@@ -541,12 +555,13 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def showEvent(self, event):
         super().showEvent(event)
-        if self.devicePixelRatioF() != self._thumb_dpr:
-            self.refresh()  # 首次 refresh 在显示之前, 显示时才知道真实倍率
+        self.refresh()  # 首次 refresh 在显示之前, 显示时才知道真实倍率; 从托盘回来也要拿新数据
 
     def event(self, e):
         if e.type() == QtCore.QEvent.Type.DevicePixelRatioChange:
             QtCore.QTimer.singleShot(0, self.refresh)  # 拖到不同倍率的屏幕后整表重画; 延后避免事件处理中重入
+        elif e.type() == QtCore.QEvent.Type.WindowActivate:
+            self._auto_refresh()  # 切回窗口就刷新, 不用按 F5
         return super().event(e)
 
     def closeEvent(self, event):
