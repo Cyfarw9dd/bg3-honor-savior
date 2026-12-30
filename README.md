@@ -7,7 +7,7 @@
 ```bash
 python3 savior.py                      # GUI(应用菜单里也有「BG3 荣誉救星」)
 python3 bg3-honour-tui.py              # TUI
-python3 bg3-honour-backup.py status    # CLI: status | backup [--save 存档名] | list | restore [N] [--save 存档名] [--dry-run] | prune | delete --id N | watch
+python3 bg3-honour-backup.py status    # CLI: status | backup [--save 存档名] | list | restore [N] [--save 存档名] [--dry-run] | prune | delete --id N | verify [--save 存档名] [--write-manifests] | watch
 ```
 
 依赖: Python 3.14+(标准库 `compression.zstd`); GUI 另需 PySide6; 系统通知需要 `notify-send`。守护状态: `systemctl --user status bg3-honour-backup`(GUI 状态栏也会显示)。
@@ -27,6 +27,22 @@ CLI 与 TUI 已冻结, 不再维护; 它们与守护、GUI 共用的核心(`bg3-
 - 无存档或无备份时列表区显示占位页(立即备份 / 刷新), 无选中行时对应动作禁用
 - 回到前台(从托盘点回、切回窗口)自动刷新, 显示期间每 15 秒刷新一次, 状态栏的游戏 / 守护状态跟着更新
 - 某一局团灭后它的组仍在(标“无现场存档, 可恢复重建”), 可直接恢复重建; TUI 只在所有存档都消失时才回退到备份区
+- 恢复在工作线程里跑(窗口不卡), 进行中动作全禁用、不关窗不退出; 确认框说明原子替换与自动回滚, 检测到 Steam 云同步在同步这局时提醒「冲突时选本地文件」; 失败时把核心日志摊开(含回滚结果)
+- ☰ 菜单「校验所有备份…」: 对每份快照做结构校验 + 清单比对, 结果非模态弹出
+- 不允许把「已经没有现场存档的那一局」仅存的最后一份备份移到回收站
+
+## 存档安全
+
+目标: 工具本身永远不可能成为存档丢失或损坏的原因. 为此:
+
+- **现场存档从不被原地写入**; 唯一的移除是同一文件系统(btrfs 子卷)内的 `rename` 进 `_replaced/`, 任何时刻存档目录都是完整的
+- **快照**: 等存档稳定 → 复制到 `.tmp` → LSPK 结构校验 + 复制期间未再写入 → 写 `_manifest.json`(逐文件 md5) → fsync → 原子改名; 任一步不过就丢弃, 不留残骸
+- **恢复**: 先校验备份(结构 + 清单), 不过则一个字节都不碰现场 → 复制到 `_staging/`(同一文件系统)并逐文件核对 → 写 `_journal/` → `renameat2(RENAME_EXCHANGE)` 原子交换(不支持时退化为两次 rename) → 旧现场归档进 `_replaced/<微秒戳>/` → 复核全部文件; **任何一步失败自动回滚**并发系统通知
+- **中断恢复**: 断电/被杀留下的 `_journal/` 由守护或 GUI 启动时自动完成或回滚, 并告知结果; `_restore.lock` 让守护在恢复期间不报警、不快照
+- **防呆**: root 运行拒绝写操作; `_replaced` 保留最近 20 次; 陈旧 `.tmp`/`_staging` 自动清理; 备注与标签文件原子写, 坏文件改名留证而不静默清空
+- **可验证**: `verify` 只读体检全部快照; `python3 -m unittest tests/test_core.py` 用崩溃注入验证以上不变量
+
+工具之外、无法控制的: Steam 云同步(恢复后若弹冲突请选本地文件; 想更稳就恢复前把 Steam 切离线)、硬件与断电、手动删除备份区或清空回收站、游戏自身的存档行为.
 
 ## 快捷键
 
@@ -40,6 +56,7 @@ bg3-save-inspect.py       .lsv 解包(LSPK v18 + LZ4/zstd), 格式见 docs/lsv-f
 bg3-honour-tui.py         curses TUI
 savior.py                 PySide6 GUI
 smoke_test.py             GUI 冒烟测试
+tests/test_core.py          核心安全不变量的单元测试(临时目录 + 崩溃注入, 不碰真实存档)
 docs/lsv-format.md        .lsv 格式参考: 头部、文件表、压缩方法、角色名提取
 ~/bin/bg3-*.py            指向以上脚本的符号链接, 供终端直接调用
 ~/.config/systemd/user/bg3-honour-backup.service
@@ -51,9 +68,12 @@ docs/lsv-format.md        .lsv 格式参考: 头部、文件表、压缩方法�
 
 TUI 与 GUI 用 importlib 按同目录加载核心(模块名 `bk`)与解包器(`bki`), 不复制核心逻辑。
 
+每份快照目录里有 `_manifest.json`(逐文件 md5, 恢复前按它核对); 备份区根目录的附属物都以 `_` 开头, 枚举快照时一律排除: `_replaced/`(被替换下来的现场存档, 保留最近 20 次)、`_journal/`(恢复日志)、`_staging/`(恢复暂存)、`_restore.lock`(恢复锁)、`_labels.json`(存档名 → 角色名, 通知用).
+
 ## 测试
 
 ```bash
+python3 -m unittest tests/test_core.py   # 核心不变量: 快照校验/恢复/崩溃注入/回滚/锁, 约 2 秒
 python3 smoke_test.py     # 真实渲染: 窗口短暂弹出, 读取真实备份数据, 抓图存 screenshot.png
 ```
 
