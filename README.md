@@ -7,20 +7,24 @@
 ```bash
 python3 savior.py                      # GUI(应用菜单里也有「BG3 荣誉救星」)
 python3 bg3-honour-tui.py              # TUI
-python3 bg3-honour-backup.py status    # CLI: status | backup | list | restore [--id N] [--dry-run] | prune | delete --id N | watch
+python3 bg3-honour-backup.py status    # CLI: status | backup | list | restore [N] [--save 存档名] [--dry-run] | prune | delete --id N | watch
 ```
 
-依赖: Python 3.14+(标准库 `compression.zstd`); GUI 另需 PySide6。守护状态: `systemctl --user status bg3-honour-backup`(GUI 状态栏也会显示)。
+依赖: Python 3.14+(标准库 `compression.zstd`); GUI 另需 PySide6; 系统通知需要 `notify-send`。守护状态: `systemctl --user status bg3-honour-backup`(GUI 状态栏也会显示)。
+守护检测到存档消失(团灭删档)或自动快照失败时发系统通知(critical 级别, Plasma 下常驻直到点掉)。
+CLI 与 TUI 已冻结, 不再维护; 它们与守护、GUI 共用的核心(`bg3-honour-backup.py`)仍在维护。
 
 ## GUI 功能
 
 - 备份列表: 存档自带 WebP 截图缩略图 + 角色/地点/大小 + 状态列“当前存档”+ 粗体(md5 比对)
-- 详情面板: 大截图 + 元信息 + 每备份备注(存 `_notes.json`, 不污染快照本体)
+- 详情面板: 大截图 + 元信息 + 每备份备注(存 `_notes.json`, 不污染快照本体; 列表的备注列同步显示)
 - 立即备份 / 恢复(游戏运行拦截 + `_replaced` 回收站 + md5 校验) / 移到回收站 / 刷新
+- 立即备份与守护自动快照都会先比对存档内容: 与该存档最近一份备份相同就不新建行, 只把截图换成最新的
 - 托盘常驻: 关窗收进托盘, 单击托盘图标恢复显示, 托盘菜单退出
 - 状态栏常驻游戏/守护状态与备份占用; 操作成功的反馈走状态栏消息, 失败才弹框
 - 工具栏右侧 ☰ 菜单(显示状态栏、关于); 记住窗口大小、分割条与状态栏显隐(`~/.config/bg3-honor-saviorrc`)
 - 无存档或无备份时列表区显示占位页(立即备份 / 刷新), 无选中行时对应动作禁用
+- 回到前台(从托盘点回、切回窗口)自动刷新, 显示期间每 15 秒刷新一次, 状态栏的游戏 / 守护状态跟着更新
 - 相比 TUI 的修复: **存档被团灭删除后仍列出备份**, 可直接恢复重建(TUI 的缺口)
 
 ## 快捷键
@@ -56,6 +60,4 @@ offscreen 平台与 `QT_QPA_PLATFORMTHEME=kde` 的组合会段错误, 不要在 
 
 ## Roadmap
 
-- [ ] sha256 去重(连续两次保存内容相同时不再快照)
-- [ ] 列表行显示备注摘要
 - [ ] Windows 版决策(单 exe 需求出现时: Go+miqt 或 C++, 本 GUI 冻结为 UX 规格)
