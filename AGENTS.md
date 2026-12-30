@@ -26,16 +26,23 @@ BG3 荣誉模式存档备份工具。用户视角的运行方式、功能与目�
 - `recover_journal` 在守护与 GUI 启动时按磁盘上的内容(清单比对, 不靠位置猜)完成或回滚未竟的恢复; 日志阶段停在 `copying` 的只需清理暂存.
 - 快照复制后必须过 LSPK 结构校验且复制期间签名未变, 写 `_manifest.json`, fsync 文件与目录后再原子改名; 不过就 `rmtree` 掉 `.tmp` 并返回 None.
 - 恢复期间写 `_restore.lock`; `watch` 对上锁的那一局不报警不快照, 但解锁后仍缺失要补报警.
-- GUI 不得把没有现场存档的那一局的最后一份备份移到回收站; root 运行时拒绝一切写操作.
+- GUI 不得把没有现场存档的那一局的最后一份备份移到回收站(实时看盘, 不信缓存; 杂项目录不算备份); 所有写入口(含 GUI 启动、verify --write-manifests、delete、prune)在 root 下拒绝.
+- 对现场路径上的目录 rmtree 之前必须 `verify_tree` 证明它是工具写入的副本; 内容不符只能 rename 进 `_replaced/<戳>-prerollback/` 留证.
+- 守护启动顺序固定: `recover_journal()` 先于 `cleanup_stale_tmp()`; 清理不得碰未完结日志引用的 `_staging/<戳>`.
+- 两个进程/线程同时快照: `.tmp` 名每次唯一, rename 前复核 dest, 对方已落地的快照只在 `verify_snapshot` 通过时才算结果.
+- GUI 的 QThread 引用只能在 `finished` 之后放手; 在 done 槽里放手会在负载下 qFatal.
+- 守护里同一问题只记一次日志(`_log_once`)、只通知一次; 一局的异常不能影响其它局.
+- 附属 JSON 顶层必须是对象, 否则改名留证; 清单损坏不等于缺失, 不补写、不背书.
 - 删除只允许轮转(`prune`)和用户确认后的单份删除; 永远不直接删除现场存档。
 
 ## 验证
 
 - `python3 bg3-honour-backup.py status` 与 `list` 只读, 可随时运行; 恢复先用 `restore --dry-run` 演示。
 - `python3 smoke_test.py` 真实构建 GUI(窗口会短暂弹出)并读取真实备份数据, 要求至少有一份备份。offscreen 平台与 `QT_QPA_PLATFORMTHEME=kde` 的组合会段错误, 不要在 headless 下跑。
-- 改核心后跑 `python3 -m unittest tests/test_core.py`: 临时目录里覆盖快照校验/丢弃、恢复(正常/团灭/坏备份)、四个断点的崩溃注入与日志恢复、复核失败回滚、锁语义、守护尊重锁、`_replaced` 上限、残留清理、篡改检测; 不碰真实存档与备份区.
+- 改核心后跑 `python3 -m unittest discover tests`: 核心用例覆盖快照校验/丢弃、同秒并发快照、恢复(正常/团灭/坏备份/清单损坏)、多断点崩溃注入与日志恢复、复核失败回滚、未知内容只挪不删、锁语义(活锁/死锁/日志写失败不漏锁/别人的恢复不碰)、守护首见补拍/单局异常隔离/尊重锁、`_replaced` 上限与时钟回拨保护、残留清理、篡改检测、畸形 LSPK 样本; GUI 用例覆盖忙碌守卫矩阵、备注保留、收起记忆、删除守卫实时复核、非 dict JSON、刷新异常安全、复原失败不挡启动、30 次恢复的线程压力. 不碰真实存档与备份区.
 - `python3 bg3-honour-backup.py verify` 只读体检全部快照(结构 + 清单); `--write-manifests` 是它唯一的写操作, 只给结构完好且无清单的旧快照补清单.
 - 改恢复/快照流水线后必须做一次真实启动的冒烟(`python3 savior.py` 活着)——`import savior` 式的冒烟看不见模块尾部定义顺序的问题.
+- 大文件(如 savior.py)分段读并核对 `totalLines`: 读取工具会静默截断; `apply_patch` 的纯新增 hunk 必须带上下文行, 否则会被贴到文件末尾.
 
 ## 文档规则
 
