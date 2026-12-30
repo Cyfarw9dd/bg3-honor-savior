@@ -74,6 +74,40 @@ def cjk_strings(data: bytes) -> list[str]:
             re.findall(rb'(?:[\xe4-\xe9][\x80-\xbf][\x80-\xbf]){2,12}', data)]
 
 
+def verify_lsv(path) -> str | None:
+    """结构校验: 头部与文件表的偏移/长度自洽, 文件表能解出 num×272 字节, 每个条目的数据块落在文件内.
+    只读文件表不解压大数据块, 适合每次快照都调用. 返回 None 表示通过, 否则返回原因"""
+    try:
+        data = path.read_bytes()
+    except OSError as e:
+        return f'无法读取: {e}'
+    if len(data) < 40:
+        return f'文件过短: {len(data)} 字节'
+    if data[:4] != b'LSPK':
+        return '签名不是 LSPK'
+    version, = struct.unpack_from('<I', data, 4)
+    if version != 18:
+        return f'包版本 v{version} (只认 v18)'
+    flist_off, flist_total = struct.unpack_from('<QI', data, 8)
+    if flist_off + 8 > len(data):
+        return '文件表偏移超出文件'
+    num, comp = struct.unpack_from('<II', data, flist_off)
+    if flist_off + 8 + comp > len(data) or flist_total != comp + 8:
+        return '文件表长度与头部/文件大小不自洽'
+    if num == 0 or num > 4096:
+        return f'条目数异常: {num}'
+    try:
+        toc = lz4_decode(data[flist_off+8:flist_off+8+comp], num*272)
+    except ValueError as e:
+        return f'文件表解压失败: {e}'
+    for k in range(num):
+        off1, off2, part, flags, size_disk, uncomp = struct.unpack_from('<IHBBII', toc, k*272 + 256)
+        if off1 + size_disk > len(data):
+            name = toc[k*272:k*272+256].split(b'\x00')[0].decode('ascii', 'replace')
+            return f'条目 {name} 的数据块超出文件'
+    return None
+
+
 def main():
     import argparse
     ap = argparse.ArgumentParser()

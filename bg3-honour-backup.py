@@ -12,13 +12,17 @@
 
 设计要点:
   - 只处理 Story/*__HonourMode 文件夹(荣誉模式存档)
-  - 快照前等待文件"稳定"(1.5s 内大小+mtime 不变), 避免复制到半写的存档
-  - 快照先写入 .tmp 再原子改名, 断电/中断不会留下坏备份
+  - 现场存档永远不被原地写入; 唯一的移除是同文件系统内的 rename 进 _replaced/ 回收站
+  - 快照前等待文件"稳定"(1.5s 内大小+mtime 不变), 复制后再核对签名并做 LSPK 结构校验, 不过就丢弃
+  - 每份快照带 _manifest.json(逐文件 md5); 落地前 fsync, 再原子改名
+  - 恢复: 先校验备份 → 复制到 _staging 并逐文件核对 → 原子交换(renameat2) → 复核; 失败自动回滚;
+    全程写 _journal/, 断电/被杀后由守护或 GUI 启动时自动完成或回滚
   - 快照前比对 HonourMode.lsv 的 md5, 与该存档最近一份备份相同则不新建(只刷新截图)
   - watch 模式下发现存档消失(团灭删档)或自动快照失败时发系统通知(notify-send)
 """
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -34,7 +38,7 @@ SAVES_DIR = Path(
 BACKUP_ROOT = Path.home() / "backups/bg3-honour"
 KEEP = 50
 STABLE_SECONDS = 1.5
-GAME_PATTERNS = ("bg3.exe", "bg3_dx11.exe", "LariLauncher.exe")
+GAME_PATTERNS = ("bg3.exe", "bg3_dx11.exe", "LariLauncher.exe", "Baldurs Gate 3/Bin/")  # 最后一条按安装路径兜底, exe 改名也认得
 
 
 def log(msg: str) -> None:
@@ -95,8 +99,102 @@ def file_md5(path: Path) -> str | None:
     return hashlib.md5(path.read_bytes()).hexdigest() if path.exists() else None
 
 
+def fsync_path(path: Path, is_dir=False) -> None:
+    """把一个文件(或目录)已写的数据刷到磁盘; rename 之前不做这步, 断电后可能得到零长度文件"""
+    fd = os.open(path, os.O_RDONLY | (os.O_DIRECTORY if is_dir else 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def fsync_tree(root: Path) -> None:
+    for f in root.rglob("*"):
+        if f.is_file():
+            fsync_path(f)
+    fsync_path(root, True)
+
+
+def write_json(path: Path, obj) -> None:
+    """原子写 JSON: 先写 .tmp 并 fsync, 再 rename 覆盖; 中断只会留下 .tmp, 不会留下半截 JSON"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=1), encoding="utf-8")
+    fsync_path(tmp)
+    tmp.replace(path)
+    fsync_path(path.parent, True)
+
+
+def folder_manifest(root: Path) -> dict:
+    """{相对路径: [大小, md5]}; 跳过 _ 开头的附属文件(_manifest.json 等)"""
+    out = {}
+    for f in sorted(root.rglob("*")):
+        if f.is_file() and not f.name.startswith("_"):
+            out[str(f.relative_to(root))] = [f.stat().st_size, file_md5(f)]
+    return out
+
+
+def verify_tree(root: Path, manifest: dict) -> str | None:
+    """目录内容与清单逐一比对(文件集合 + 大小 + md5); 一致返回 None, 否则返回差异说明"""
+    actual = folder_manifest(root)
+    if actual == manifest:
+        return None
+    missing = sorted(set(manifest) - set(actual))
+    extra = sorted(set(actual) - set(manifest))
+    changed = sorted(k for k in set(actual) & set(manifest) if actual[k] != manifest[k])
+    return f"缺 {missing} 多 {extra} 内容变了 {changed}"
+
+
+_VERIFY_LSV = None
+
+
+def lsv_error(path: Path) -> str | None:
+    """.lsv 结构校验(解析逻辑归 bg3-save-inspect.py); 返回 None 表示通过.
+    解包器加载不了时跳过该项(返回 None), 不因此拒绝正常快照"""
+    global _VERIFY_LSV
+    if _VERIFY_LSV is None:
+        try:
+            import importlib.util as importutil
+            spec = importutil.spec_from_file_location("bki", Path(__file__).with_name("bg3-save-inspect.py"))
+            mod = importutil.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _VERIFY_LSV = mod.verify_lsv
+        except Exception as e:
+            log(f"提示: 无法加载解包器做结构校验({e})")
+            _VERIFY_LSV = lambda p: None
+    return _VERIFY_LSV(path)
+
+
+def exchange_dirs(a: Path, b: Path) -> bool:
+    """renameat2(RENAME_EXCHANGE): 原子交换两个目录, 任何时刻两个路径上都各有完整目录.
+    内核或文件系统不支持时返回 False, 调用方退化为两次 rename"""
+    import ctypes
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        fn = libc.renameat2
+    except (OSError, AttributeError):
+        return False
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    AT_FDCWD, RENAME_EXCHANGE = -100, 2
+    return fn(AT_FDCWD, str(a).encode(), AT_FDCWD, str(b).encode(), RENAME_EXCHANGE) == 0
+
+
+_FAULT = {"at": None}  # 测试用: 设成某个检查点名, 走到那里就抛错, 模拟断电/被杀
+
+
+def _fault(point: str) -> None:
+    if _FAULT["at"] == point:
+        _FAULT["at"] = None
+        raise RuntimeError(f"注入故障: {point}")
+
+
 def snapshot(save_dir: Path, reason: str) -> Path | None:
-    """把存档文件夹快照到备份区, 返回快照目录"""
+    """把存档文件夹快照到备份区, 返回快照目录; 任何一步不过都返回 None 且不留残骸.
+    等稳定 → 去重 → 复制到 .tmp → 结构校验 + 复制期间未再写入 → 写清单 → fsync → 原子改名"""
+    if os.geteuid() == 0:
+        log("拒绝: 不要以 root 运行, 会在游戏存档目录留下 root 文件")
+        return None
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     dest = BACKUP_ROOT / save_dir.name / stamp
     tmp = dest.with_suffix(".tmp")
@@ -106,6 +204,7 @@ def snapshot(save_dir: Path, reason: str) -> Path | None:
     if not wait_stable(save_dir):
         log(f"警告: {save_dir.name} 持续写入超时, 放弃本次快照")
         return None
+    sig = folder_signature(save_dir)  # 稳定后的签名; 复制期间再变说明游戏在写, 这份不能要
     # 内容去重: 现场存档与最近一份备份相同时不新建快照, 只把截图换成最新的
     snaps = snapshots_for(save_dir.name)
     live_lsv, live_webp = save_dir / "HonourMode.lsv", save_dir / "HonourMode.WebP"
@@ -117,6 +216,7 @@ def snapshot(save_dir: Path, reason: str) -> Path | None:
                                        thumb.read_bytes() != live_webp.read_bytes()):
                 tmp_thumb = thumb.with_suffix(".WebP.tmp")
                 shutil.copy2(live_webp, tmp_thumb)
+                fsync_path(tmp_thumb)
                 tmp_thumb.replace(thumb)
                 log(f"跳过: 存档内容与最近备份 {latest.name} 相同, 只更新了截图")
             else:
@@ -124,8 +224,35 @@ def snapshot(save_dir: Path, reason: str) -> Path | None:
             return latest
     BACKUP_ROOT.mkdir(parents=True, exist_ok=True)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(save_dir, tmp)
-    tmp.rename(dest)
+    try:
+        shutil.copytree(save_dir, tmp)
+    except FileNotFoundError:
+        log(f"跳过: {save_dir.name} 在复制时消失(团灭删档)")
+        shutil.rmtree(tmp, ignore_errors=True)
+        return None
+    except Exception as e:
+        log(f"警告: 复制 {save_dir.name} 失败: {e}")
+        shutil.rmtree(tmp, ignore_errors=True)
+        return None
+    lsv = tmp / "HonourMode.lsv"
+    problem = lsv_error(lsv) if lsv.exists() else "缺少 HonourMode.lsv"
+    if problem is None and folder_signature(save_dir) != sig:
+        problem = "复制期间存档仍在写入"
+    if problem is not None:
+        log(f"警告: 快照校验不过({problem}), 已丢弃")
+        shutil.rmtree(tmp, ignore_errors=True)
+        return None
+    try:
+        write_json(tmp / "_manifest.json",
+                   {"created": datetime.now().isoformat(timespec="seconds"), "files": folder_manifest(tmp)})
+        fsync_tree(tmp)
+        _fault("before_snapshot_rename")
+        tmp.rename(dest)
+        fsync_path(dest.parent, True)
+    except Exception as e:
+        log(f"警告: 落地快照失败: {e}")
+        shutil.rmtree(tmp, ignore_errors=True)
+        return None
     size_mb = sum(f.stat().st_size for f in dest.rglob("*") if f.is_file()) / 1e6
     log(f"已备份({reason}): {dest.name} ({size_mb:.1f}MB)")
     prune(save_dir.name)
@@ -166,6 +293,36 @@ def prune(save_name: str) -> int:
         shutil.rmtree(v)
     if victims:
         log(f"轮转: 删除 {len(victims)} 份旧备份 (保留 {len(snaps) - len(victims)})")
+    return len(victims)
+
+
+def cleanup_stale_tmp() -> int:
+    """清掉备份区里残留的半截目录(*.tmp 与 _staging/*), 只动修改时间超过 1 小时的; 返回清理数量"""
+    n, cutoff = 0, time.time() - 3600
+    if BACKUP_ROOT.is_dir():
+        for p in BACKUP_ROOT.glob("*/*.tmp"):
+            if p.is_dir() and p.stat().st_mtime < cutoff:
+                shutil.rmtree(p, ignore_errors=True)
+                n += 1
+        staging = BACKUP_ROOT / "_staging"
+        for p in staging.glob("*") if staging.is_dir() else []:
+            if p.is_dir() and p.stat().st_mtime < cutoff:
+                shutil.rmtree(p, ignore_errors=True)
+                n += 1
+    if n:
+        log(f"清理: 删除 {n} 个残留的半截目录")
+    return n
+
+
+def prune_replaced(keep: int = 20) -> int:
+    """_replaced 只保留最近 keep 次替换下来的现场存档(备份区才是安全网, 这里只是后悔药); 返回删除数量"""
+    d = BACKUP_ROOT / "_replaced"
+    if not d.is_dir():
+        return 0
+    entries = sorted(p for p in d.iterdir() if p.is_dir())
+    victims = entries[:-keep] if len(entries) > keep else []
+    for v in victims:
+        shutil.rmtree(v, ignore_errors=True)
     return len(victims)
 
 
