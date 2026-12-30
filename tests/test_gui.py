@@ -49,6 +49,7 @@ class _Ev:
 class GuiCase(unittest.TestCase):
     def setUp(self):
         app()  # QWidget 之前必须先有 QApplication
+        savior._info_cache.clear(); savior._analyze_cache.clear()  # md5 缓存跨用例共享, 假存档内容相同会串味
         self.root = Path(tempfile.mkdtemp(prefix="bk-gui-"))
         (self.root / "saves").mkdir()
         bk.SAVES_DIR, bk.BACKUP_ROOT, bk.STABLE_SECONDS = self.root / "saves", self.root / "backups", 0.02
@@ -199,6 +200,38 @@ class GuiCase(unittest.TestCase):
         w._timer.stop()
         w.deleteLater()
         self.assertTrue(w._recovery_notes and "出错" in w._recovery_notes[0])
+
+
+    def test_honour_state_markers(self):
+        d = self.live(b"A" * 10)
+        bk.snapshot(d, "t")
+        self.live(b"B" * 10)  # 让这份快照不再是"当前存档", 行状态才会显示荣誉标记
+        real_peek = savior._peek
+        savior._peek = lambda data: ("翠丝卡娅", "WLD_Main_A", True)
+        try:
+            w = savior.MainWindow(); w.show(); app().processEvents()
+            w._timer.stop(); self.w = w
+            head = w.tree.topLevelItem(0)
+            self.assertIn("荣誉模式已关闭", head.text(savior.COL_STATE))
+            self.assertIn("荣誉已关闭", head.child(0).text(savior.COL_STATE))
+            w.tree.setCurrentItem(head.child(0)); app().processEvents()
+            self.assertIn("⚠", w.d_vals["状态"].text())
+            self.assertIn("荣誉模式已关闭", w.d_live.text())
+            w._busy = False; w.close(); self.w = None
+        finally:
+            savior._peek = real_peek
+        # 档案侧: 存档内标记为假, 但档案列了这一局
+        real_prof = bk.profile_disabled_sessions
+        bk.profile_disabled_sessions = lambda: ["g"]
+        try:
+            w = savior.MainWindow(); w.show(); app().processEvents()
+            w._timer.stop(); self.w = w
+            self.assertIn("荣誉模式已关闭", w.tree.topLevelItem(0).text(savior.COL_STATE))
+            w.tree.setCurrentItem(w.tree.topLevelItem(0).child(0)); app().processEvents()
+            self.assertIn("DisabledSingleSaveSessions", w.d_live.toolTip())  # 解释来自档案侧
+            w._busy = False; w.close(); self.w = None
+        finally:
+            bk.profile_disabled_sessions = real_prof
 
     def test_worker_thread_lifetime_stress(self):
         """子进程里连做 30 次 5ms 的假恢复: QThread 若在 run() 结束前被回收会 qFatal(SIGABRT), 退出码非 0"""

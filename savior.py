@@ -66,49 +66,33 @@ def level_zh(level):
 
 # ---------- .lsv 解析(照搬 TUI: md5/角色/地点, 双层缓存) ----------
 
-_info_cache = {}     # md5 -> (角色名, 地点)
+_info_cache = {}     # md5 -> (角色名, 地点, 荣誉模式已关闭)
 _analyze_cache = {}  # Path -> ((mtime_ns, size), (md5, info, mtime))
 
 
 def _peek(data):
-    """解析 .lsv 字节: 只解压 meta.lsf + SaveInfo.json"""
-    out = {}
+    """解析 .lsv 字节: 只解压 meta.lsf + SaveInfo.json. 返回 (角色, 地点, 荣誉模式已关闭)
+    角色名读 meta.lsf 的 LeaderName 属性(任何文字都能取); 解析失败退回"第一串 CJK"的老办法"""
+    char, level, honour_off = "", "", False
     try:
-        flist_off, = struct.unpack_from("<Q", data, 8)
-        num, comp = struct.unpack_from("<II", data, flist_off)
-        toc = bki.lz4_decode(data[flist_off+8:flist_off+8+comp], num*272)
-        for k in range(num):
-            o = k*272
-            name = toc[o:o+256].split(b"\x00")[0].decode("ascii", "replace")
-            if name not in ("meta.lsf", "SaveInfo.json"):
-                continue
-            off1, off2, part, flags, size_disk, uncomp = struct.unpack_from("<IHBBII", toc, o+256)
-            blob = data[off1:off1+size_disk]
-            m = flags & 0x0F
-            if m == 0x02:
-                raw = bki.lz4_decode(blob, uncomp)
-            elif m == 0x03:
-                with _zstd.ZstdFile(io.BytesIO(blob)) as f:
-                    raw = f.read()
-            elif m == 0x01:
-                import zlib
-                raw = zlib.decompress(blob)
-            else:
-                raw = blob
-            out[name] = raw
+        out = bki.peek_entries(data, ("meta.lsf", "SaveInfo.json"))
     except Exception:
-        pass
-    char = ""
+        out = {}
     if "meta.lsf" in out:
-        cjk = bki.cjk_strings(out["meta.lsf"])
-        char = cjk[0] if cjk else ""
-    level = ""
+        try:
+            state = bki.save_honour_state(out["meta.lsf"])
+            char = state.get("leader") or ""
+            honour_off = bool(state.get("single_save_disabled")) or state.get("dishonor") not in (
+                None, "", "00000000-0000-0000-0000-000000000000")
+        except Exception:
+            cjk = bki.cjk_strings(out["meta.lsf"])
+            char = cjk[0] if cjk else ""
     if "SaveInfo.json" in out:
         try:
             level = json.loads(out["SaveInfo.json"]).get("Current Level", "")
         except Exception:
             pass
-    return char, level
+    return char, level, honour_off
 
 
 def analyze(lsv):
@@ -245,6 +229,10 @@ def load_groups():
     现场存档与备份区取并集: 某局团灭后只要还有备份就仍然列出, 可直接恢复重建."""
     saves = {s.name: s for s in bk.honour_saves()}
     names = sorted(set(saves) | set(bk.backup_save_names()))
+    try:  # 档案里已关闭荣誉模式的 session GUID; 读不到就当空(不影响别的功能)
+        disabled = set(bk.profile_disabled_sessions())
+    except Exception:
+        disabled = set()
     groups, labels = [], load_labels()
     for name in names:
         live = None
@@ -252,14 +240,15 @@ def load_groups():
             f = saves[name] / "HonourMode.lsv"
             try:  # 存档随时可能被游戏删掉(团灭)或正在写: 读不到就当没有现场存档
                 if f.exists():
-                    md5, (char, level), mtime = analyze(f)
-                    live = dict(char=char, level=level, mtime=mtime,
+                    md5, (char, level, honour_off), mtime = analyze(f)
+                    live = dict(char=char, level=level, mtime=mtime, honour_off=honour_off,
                                 size=f.stat().st_size, md5=md5)
             except OSError:
                 live = None
         snaps = list(reversed(bk.snapshots_for(name)))  # 新的在前
         char = live["char"] if live else ""
         total, newest = 0.0, live["mtime"] if live else 0.0
+        snap_off = False  # 最新快照里的标记(没有现场存档时用它判断)
         for p in snaps:
             try:
                 total += snap_total_mb(p)
@@ -268,13 +257,17 @@ def load_groups():
             f = p / "HonourMode.lsv"
             try:  # 快照目录可能正被守护轮转掉
                 if f.exists():
-                    md5, (c, _level), mtime = analyze(f)  # 文件未变时命中缓存
+                    md5, (c, _level, h_off), mtime = analyze(f)  # 文件未变时命中缓存
                     newest = max(newest, mtime)
                     if not char:
                         char = c
+                    if not snap_off:
+                        snap_off = h_off
             except OSError:
                 pass
-        groups.append(dict(name=name, char=char, live=live, snaps=snaps,
+        # 荣誉模式已关闭: 现场存档自己说的, 或档案的 DisabledSingleSaveSessions 列了这一局
+        honour_off = (live["honour_off"] if live else snap_off) or (name.split("__")[0] in disabled)
+        groups.append(dict(name=name, char=char, live=live, snaps=snaps, honour_off=honour_off,
                            total_mb=total, newest=newest))
         if char and labels.get(name) != char:
             labels[name] = char
@@ -784,8 +777,9 @@ class MainWindow(QtWidgets.QMainWindow):
             head.setToolTip(COL_WHEN, g["name"])
             head.setText(COL_LEVEL, f"{len(g['snaps'])} 份")
             head.setText(COL_SIZE, f"{g['total_mb']:.0f} MB")
-            head.setText(COL_STATE, f"现场存档 {fmt_when(g['live']['mtime'])}" if g["live"]
-                         else ("无现场存档, 可恢复重建" if g["snaps"] else "无现场存档, 也无备份"))
+            state = f"现场存档 {fmt_when(g['live']['mtime'])}" if g["live"] else (
+                "无现场存档, 可恢复重建" if g["snaps"] else "无现场存档, 也无备份")
+            head.setText(COL_STATE, state + ("  ⚠ 荣誉模式已关闭" if g["honour_off"] else ""))
             head.setData(COL_WHEN, QtCore.Qt.ItemDataRole.UserRole, ("group", g["name"]))
             if g["snaps"]:  # 组头用该局最新一张截图做小图标
                 pm = thumb_pixmap(g["snaps"][0], 40, 22, self._thumb_dpr)
@@ -797,11 +791,12 @@ class MainWindow(QtWidgets.QMainWindow):
             for snap in g["snaps"]:
                 it = QtWidgets.QTreeWidgetItem(head)
                 f = snap / "HonourMode.lsv"
+                honour_off = False
                 if f.exists():
-                    md5, (char, level), mtime = analyze(f)
+                    md5, (char, level, honour_off), mtime = analyze(f)
                     when = fmt_when(mtime)
                 else:
-                    md5, (char, level), mtime = None, ("", ""), None
+                    md5, (char, level, honour_off), mtime = None, ("", "", False), None
                     when = f"{fmt_stamp(snap.name)} (缺少 .lsv)"
                 try:
                     mb = snap_total_mb(snap)
@@ -811,7 +806,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 it.setText(COL_WHEN, when)
                 it.setText(COL_LEVEL, level_zh(level) or "—")
                 it.setText(COL_SIZE, f"{mb:.1f} MB")
-                it.setText(COL_STATE, "当前存档" if is_cur else "—")
+                it.setText(COL_STATE, "当前存档" if is_cur else ("荣誉已关闭" if honour_off else "—"))
                 it.setText(COL_NOTE, notes.get(snap.name, ""))
                 it.setTextAlignment(COL_SIZE, QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
                 pm = thumb_pixmap(snap, 96, 54, self._thumb_dpr)
@@ -950,9 +945,15 @@ class MainWindow(QtWidgets.QMainWindow):
         live = g["live"]
         if live:
             self.d_live.setText(f"{live['char'] or '?'} · {level_zh(live['level']) or '?'} · "
-                                f"{fmt_when(live['mtime'])} · {live['size']/1e6:.1f} MB")
+                                f"{fmt_when(live['mtime'])} · {live['size']/1e6:.1f} MB"
+                                + ("  ⚠ 荣誉模式已关闭(存档标记)" if live['honour_off'] else ""))
         else:
             self.d_live.setText("未找到这一局的现场存档(团灭或手动删除), 可从下面的备份重建")
+        if g["honour_off"]:
+            self.d_live.setToolTip("这一局的荣誉模式已被关闭: 存档内 DisabledSingleSave 为真, 或档案 profile8.lsf 的\n"
+                                   "DisabledSingleSaveSessions 列了它. 恢复团灭前的快照可还原存档侧标记; 档案侧标记需另行处理.")
+        else:
+            self.d_live.setToolTip("")
         self.d_note.setEnabled(snap is not None)
         if snap is None:  # 组头: 该局摘要
             newest = g["snaps"][0] if g["snaps"] else None
@@ -974,8 +975,9 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         name, sp = snap
         f = sp / "HonourMode.lsv"
+        honour_off = False
         if f.exists():
-            md5, (char, level), mtime = analyze(f)
+            md5, (char, level, honour_off), mtime = analyze(f)
             when = fmt_when(mtime)
             live_md5 = self.live_by_name.get(name, {}).get("md5")
             is_cur = bool(live_md5 and md5 == live_md5)
@@ -993,7 +995,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.d_vals["角色"].setText(char or "—")
         self.d_vals["地点"].setText(level_zh(level) or "—")
         self.d_vals["大小"].setText(f"{snap_total_mb(sp):.1f} MB")
-        self.d_vals["状态"].setText("当前存档内容" if is_cur else "—")
+        self.d_vals["状态"].setText(("当前存档内容" if is_cur else "—") + ("  ⚠ 荣誉模式已关闭" if honour_off else ""))
         self.d_vals["编号"].setText(f"{g['snaps'].index(sp) + 1} / {len(g['snaps'])}")
         self.d_path.setText(str(sp))
         if not keep_note:

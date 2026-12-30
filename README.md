@@ -7,17 +7,18 @@
 ```bash
 python3 savior.py                      # GUI(应用菜单里也有「BG3 荣誉救星」)
 python3 bg3-honour-tui.py              # TUI
-python3 bg3-honour-backup.py status    # CLI: status | backup [--save 存档名] | list | restore [N] [--save 存档名] [--dry-run] | prune | delete --id N | verify [--save 存档名] [--write-manifests] | watch
+python3 bg3-honour-backup.py status    # CLI: status | backup [--save 存档名] | list | restore [N] [--save 存档名] [--dry-run] | prune | delete --id N | verify [--save 存档名] [--write-manifests] | honour | watch
 ```
 
 依赖: Python 3.14+(标准库 `compression.zstd`); GUI 另需 PySide6; 系统通知需要 `notify-send`。守护状态: `systemctl --user status bg3-honour-backup`(GUI 状态栏也会显示)。
-守护检测到存档消失(团灭删档)或自动快照失败时发系统通知(critical 级别, Plasma 下常驻直到点掉), 标题带主控角色名(来自备份区的 `_labels.json`)。
+守护检测到存档消失(团灭删档)时发 critical 系统通知; 某一局的荣誉模式被关闭(见下节)也只通知一次; 自动快照失败发普通通知。标题带主控角色名(来自备份区的 `_labels.json`)。
+`bg3-honour-backup.py honour` 只读列出每一局的荣誉模式状态(存档内标记 + 档案禁用列表)。
 CLI 与 TUI 已冻结, 不再维护; 它们与守护、GUI 共用的核心(`bg3-honour-backup.py`)仍在维护。
 
 ## GUI 功能
 
-- 备份列表按局分组: 组头是主控角色名(取不到时用存档名前 8 位)+ 份数 + 占用 + 现场存档状态, 单击组头展开/收起; 最近活动的一局默认展开并选中其最新一份, 其余收起, 你手动改过的展开状态在自动刷新后保持; 组内与组间都新的在前
-- 备份行: 存档自带 WebP 截图缩略图 + 时间/地点/大小/状态/备注, 与现场存档 md5 相同的行标“当前存档”并加粗
+- 备份列表按局分组: 组头是主控角色名(读存档内 `LeaderName` 属性, 任何文字都能取; 读不到时用存档名前 8 位)+ 份数 + 占用 + 现场存档状态, 这一局荣誉模式被关闭时追加「⚠ 荣誉模式已关闭」, 单击组头展开/收起; 最近活动的一局默认展开并选中其最新一份, 其余收起, 你手动改过的展开状态在自动刷新后保持; 组内与组间都新的在前
+- 备份行: 存档自带 WebP 截图缩略图 + 时间/地点/大小/状态/备注, 与现场存档 md5 相同的行标“当前存档”并加粗, 快照里已被转为自定义模式的行标「荣誉已关闭」
 - 详情面板: 大截图 + 元信息 + 每备份备注(存各存档目录下的 `_notes.json`, 不污染快照本体; 列表的备注列同步显示); 选中组头时显示该局摘要, 现场存档一行始终跟随所选行所属的局
 - 立即备份(选中备份行或组头时只备份那一局, 没选中则备份全部) / 恢复(游戏运行拦截 + `_replaced` 回收站 + 逐文件校验) / 移到回收站 / 刷新; 备份与恢复都在工作线程里跑, 窗口不卡
 - 立即备份与守护自动快照都会先比对存档内容: 与该存档最近一份备份相同就不新建行, 只把截图换成最新的
@@ -46,6 +47,14 @@ CLI 与 TUI 已冻结, 不再维护; 它们与守护、GUI 共用的核心(`bg3-
 - **可验证**: `verify` 只读体检全部快照(清单损坏报 ✗, `--write-manifests` 只给没有清单的补写); `python3 -m unittest discover tests` 用崩溃注入、并发与 GUI 压力验证以上不变量
 
 工具之外、无法控制的: Steam 云同步(团灭后恢复: 恢复前把 Steam 切离线, 进游戏先做一次新保存再联网——若恢复的正是上次上传云端的那份, Steam 可能不弹框直接应用云端状态[推测]; 平时若弹冲突请选本地文件)、硬件与断电、手动删除备份区或清空回收站、游戏自身的存档行为. 冻结的 TUI 的 d 键与 CLI 的 `delete` 不经过核心的最后一份保护, 删除请在 GUI 做.
+
+## 荣誉模式的状态在哪
+
+荣誉模式是否还有效由**两处标记**决定(本机已解码核实, 详见 `docs/lsv-format.md`):存档包内 `meta.lsf` 的 `DisabledSingleSave` / `DishonorDifficultySelection`, 和玩家档案 `profile8.lsf` 的 `DisabledSingleSaveSessions` 列表(session GUID)。团灭后选「以自定义模式继续」, 游戏会改这两处(推断, 与社区工具一致)。
+
+- **恢复一份团灭前的快照**: 存档侧标记随整个 `.lsv` 一起还原, 荣誉规则回来; 档案侧那条 GUID **不处理**(复活功能未实现)——所以恢复后若游戏仍把这一局当自定义模式, 需要另行处理档案
+- 工具能**看见**两处: 守护在档案把这局列进禁用列表、或新快照里 `DisabledSingleSave` 为真时各发一次通知; GUI 组头/状态列/详情面板都有标记
+- 恢复前关 Steam Cloud(档案与存档都在它的同步范围内)
 
 ## 快捷键
 

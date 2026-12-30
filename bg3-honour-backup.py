@@ -3,6 +3,7 @@
 
 用法:
   bg3-honour-backup.py status                # 查看存档与备份状态
+  bg3-honour-backup.py honour                # 每一局的荣誉模式状态(存档内标记 + 档案禁用列表, 只读)
   bg3-honour-backup.py backup                # 手动立即备份一次
   bg3-honour-backup.py watch [-i 秒]         # 守护模式: 监控存档变化, 稳定后自动快照
   bg3-honour-backup.py list                  # 列出所有备份
@@ -19,6 +20,7 @@
     全程写 _journal/, 断电/被杀后由守护或 GUI 启动时自动完成或回滚
   - 快照前比对 HonourMode.lsv 的 md5, 与该存档最近一份备份相同则不新建(只刷新截图)
   - watch 模式下发现存档消失(团灭删档)或自动快照失败时发系统通知(notify-send)
+  - 荣誉模式被关闭(存档内 DisabledSingleSave 为真, 或档案 profile8.lsf 列进 DisabledSingleSaveSessions)只通知一次
 """
 import argparse
 import json
@@ -36,6 +38,8 @@ SAVES_DIR = Path(
     "Baldur's Gate 3/PlayerProfiles/Public/Savegames/Story"
 )
 BACKUP_ROOT = Path.home() / "backups/bg3-honour"
+PROFILE8 = SAVES_DIR.parent.parent / "profile8.lsf"  # 玩家档案: 荣誉模式被关闭的 session 记在它的 DisabledSingleSaveSessions 里
+ZERO_GUID = "00000000-0000-0000-0000-000000000000"
 KEEP = 50
 STABLE_SECONDS = 1.5
 GAME_PATTERNS = ("bg3.exe", "bg3_dx11.exe", "bg3_vulkan.exe", "LariLauncher.exe", "Baldurs Gate 3/Bin/")  # 最后一条按安装路径兜底, exe 改名也认得
@@ -43,6 +47,15 @@ GAME_PATTERNS = ("bg3.exe", "bg3_dx11.exe", "bg3_vulkan.exe", "LariLauncher.exe"
 
 def log(msg: str) -> None:
     print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
+
+
+def _log_once(counter: dict, key: str, msg: str) -> int:
+    """同一问题第一次记日志, 之后每 50 次记一次, 不刷屏; 返回这是第几次(调用方据此决定要不要通知)"""
+    n = counter.get(key, 0) + 1
+    counter[key] = n
+    if n == 1 or n % 50 == 0:
+        log(msg + ("" if n == 1 else f" (已连续 {n} 次)"))
+    return n
 
 
 def honour_saves() -> list[Path]:
@@ -159,6 +172,29 @@ def verify_tree(root: Path, manifest: dict) -> str | None:
 
 _VERIFY_LSV = None
 _LSV_CHECK_UNAVAILABLE = False  # 解包器没加载上时为 True: verify 会标注"未做结构校验"
+_INSPECTOR = None
+
+
+def inspector():
+    """延迟加载解包器模块(解析逻辑归 bg3-save-inspect.py); 加载不了返回 None, 调用方降级"""
+    global _INSPECTOR, _LSV_CHECK_UNAVAILABLE
+    if _INSPECTOR is None:
+        try:
+            import importlib.util as importutil
+            spec = importutil.spec_from_file_location("bki", Path(__file__).resolve().with_name("bg3-save-inspect.py"))
+            mod = importutil.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            if not callable(getattr(mod, "verify_lsv", None)):
+                raise ValueError("解包器缺少 verify_lsv")
+            _INSPECTOR = mod
+        except Exception as e:
+            log(f"提示: 无法加载解包器, 结构校验与荣誉状态读取都跳过({e})")
+            globals()["_LSV_CHECK_UNAVAILABLE"] = True
+            _INSPECTOR = False
+    return _INSPECTOR or None
+
+
+_VERIFY_LSV = None  # 结构校验函数: 测试可注入(设为可调用对象); 默认从解包器取 verify_lsv
 
 
 def lsv_error(path: Path) -> str | None:
@@ -166,20 +202,51 @@ def lsv_error(path: Path) -> str | None:
     解包器加载不了时跳过该项(返回 None), 不因此拒绝正常快照"""
     global _VERIFY_LSV
     if _VERIFY_LSV is None:
-        try:
-            import importlib.util as importutil
-            spec = importutil.spec_from_file_location("bki", Path(__file__).resolve().with_name("bg3-save-inspect.py"))
-            mod = importutil.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            _VERIFY_LSV = mod.verify_lsv
-        except Exception as e:
-            log(f"提示: 无法加载解包器做结构校验({e})")
-            globals()["_LSV_CHECK_UNAVAILABLE"] = True
-            _VERIFY_LSV = lambda p: None
+        mod = inspector()
+        if mod is None:
+            return None
+        _VERIFY_LSV = mod.verify_lsv
     try:
         return _VERIFY_LSV(path)
     except Exception as e:  # 校验器自己的 bug 不能炸掉快照
         return f"校验异常: {e!r}"
+
+
+def profile_disabled_sessions() -> list[str]:
+    """档案 profile8.lsf 的 DisabledSingleSaveSessions: 已关闭荣誉模式的 session GUID(小写); 读不到返回 []"""
+    mod = inspector()
+    if mod is None or not PROFILE8.exists():
+        return []
+    try:
+        return mod.profile_disabled_sessions(PROFILE8.read_bytes())
+    except Exception as e:
+        _log_once(_PROFILE_ERRORS, "profile", f"提示: 读取档案失败({e})")
+        return []
+
+
+_PROFILE_ERRORS: dict[str, int] = {}
+
+
+def save_honour_off(lsv: Path) -> dict:
+    """存档内的荣誉模式状态(只读 .lsv 里的 meta.lsf): {leader, session, single_save_disabled, dishonor, off}
+    off = DisabledSingleSave 为真 或 DishonorDifficultySelection 不是零 GUID; 读不到返回 {}"""
+    mod = inspector()
+    if mod is None or not lsv.exists():
+        return {}
+    try:
+        state = mod.save_honour_state(mod.peek_entries(lsv.read_bytes(), {"meta.lsf"})["meta.lsf"])
+        state["off"] = bool(state.get("single_save_disabled")) or state.get("dishonor") not in (None, "", ZERO_GUID)
+        return state
+    except Exception as e:
+        _log_once(_PROFILE_ERRORS, "meta", f"提示: 读取存档荣誉状态失败({e})")
+        return {}
+
+
+def _warn_honour_off(save_name: str, why: str) -> None:
+    log(f"⚠ 荣誉模式已关闭: {save_name} — {why}")
+    notify(f"{save_label(save_name)} 的荣誉模式已被关闭",
+           f"{why}。多半是团灭后选了「以自定义模式继续」。退出游戏后打开「荣誉救星」恢复团灭前的快照; "
+           f"存档侧标记会随之还原, 档案侧的标记需另行处理(复活功能未实现)。")
 
 
 def exchange_dirs(a: Path, b: Path) -> bool:
@@ -438,15 +505,6 @@ def cmd_backup(args):
     return 0
 
 
-def _log_once(counter: dict, key: str, msg: str) -> int:
-    """同一问题第一次记日志, 之后每 50 次记一次, 不刷屏; 返回这是第几次(调用方据此决定要不要通知)"""
-    n = counter.get(key, 0) + 1
-    counter[key] = n
-    if n == 1 or n % 50 == 0:
-        log(msg + ("" if n == 1 else f" (已连续 {n} 次)"))
-    return n
-
-
 def cmd_watch(args):
     if not require_user():
         return 1
@@ -464,6 +522,7 @@ def cmd_watch(args):
     existed: set[str] = set()
     errors: dict[str, int] = {}
     last_housekeeping = time.monotonic()
+    profile_stamp, warned = None, set()  # 档案 mtime 变化才重读; 每局只通知一次, 存档消失后重新武装
     while True:
         try:
             locked = restore_lock_save()  # 正在恢复的那一局: 不报警、不快照
@@ -482,16 +541,32 @@ def cmd_watch(args):
                     log("提示: 未安装 notify-send, 无法发系统通知")
             # 被锁的那一局若在锁期间消失, 先留在 existed 里: 解锁后还没回来就补报警
             existed = (names | {locked}) if locked in existed else names
+            stamp = PROFILE8.stat().st_mtime_ns if PROFILE8.exists() else None
+            if stamp != profile_stamp:  # 档案变了: 看本局是否被列进 DisabledSingleSaveSessions
+                profile_stamp = stamp
+                disabled = set(profile_disabled_sessions())
+                for s in saves:
+                    listed = s.name.split("__")[0] in disabled
+                    if not listed and s.name in warned and not save_honour_off(s / "HonourMode.lsv").get("off"):
+                        warned.discard(s.name)  # 档案不再列它、存档内也没标记: 重新武装, 再被列进来时再提醒
+                    if listed and s.name not in warned:
+                        warned.add(s.name)
+                        _warn_honour_off(s.name, "档案 profile8.lsf 把这一局列进了 DisabledSingleSaveSessions")
+            warned &= names  # 存档消失后重新武装, 再出现(或被恢复)时再提醒一次
             for s in saves:
                 try:
                     sig = folder_signature(s)
                     first = s.name not in last_sig  # 首见(含守护停机期间的变化)也快照一次, 去重会消化没变的
                     if s.name != locked and s.name != restore_lock_save() and (first or sig != last_sig[s.name]):
                         errors.pop(s.name, None)
-                        if snapshot(s, "启动补拍" if first else "自动") is None:
+                        dest = snapshot(s, "启动补拍" if first else "自动")
+                        if dest is None:
                             notify(f"{save_label(s.name)} 的自动备份未成功",
                                    f"存档 {s.name} 本次快照被放弃(持续写入超时或校验不过); 下次检测到变化时再试。",
                                    urgency="normal")
+                        elif s.name not in warned and save_honour_off(dest / "HonourMode.lsv").get("off"):
+                            warned.add(s.name)
+                            _warn_honour_off(s.name, "存档内 DisabledSingleSave 为真(已被转为自定义模式)")
                     last_sig[s.name] = sig
                 except Exception as e:  # 一局的意外不能拖垮其它局; 只在第一次通知, 不每轮弹窗
                     if _log_once(errors, s.name, f"错误: 自动快照异常: {e}") == 1:
@@ -965,6 +1040,24 @@ def cmd_prune(args):
     return 0
 
 
+def cmd_honour(args):
+    """只读: 每一局的荣誉模式状态(存档内标记 + 档案禁用列表)"""
+    disabled = set(profile_disabled_sessions())
+    saves = honour_saves()
+    if not saves:
+        print("未找到荣誉模式存档")
+    for s in saves:
+        state = save_honour_off(s / "HonourMode.lsv")
+        in_profile = s.name.split("__")[0] in disabled
+        flag = state.get("off", False)
+        print(f"{save_label(s.name)} ({s.name}): " + ("已关闭" if flag or in_profile else "荣誉模式")
+              + (f"  存档内 DisabledSingleSave={state.get('single_save_disabled')}" if state else "  (存档内标记未读到)")
+              + ("  档案已列入禁用" if in_profile else ""))
+    if disabled:
+        print(f"档案禁用列表: {', '.join(sorted(disabled))}")
+    return 0
+
+
 def cmd_delete(args):
     if args.id is None:
         log("delete 需要 --id")
@@ -1022,6 +1115,7 @@ def main():
     d = sub.add_parser("delete", help="删除指定备份")
     d.add_argument("--id", type=int, default=None)
     sub.add_parser("status", help="当前状态")
+    sub.add_parser("honour", help="每一局的荣誉模式状态(只读)")
     v = sub.add_parser("verify", help="校验所有备份的完整性(只读)")
     v.add_argument('--save', metavar='存档名', default=None, help='只校验这一个存档')
     v.add_argument('--write-manifests', action='store_true',
@@ -1029,7 +1123,7 @@ def main():
     args = ap.parse_args()
     cmds = {"backup": cmd_backup, "watch": cmd_watch, "list": cmd_list,
             "restore": cmd_restore, "prune": cmd_prune,
-            "delete": cmd_delete, "status": cmd_status, "verify": cmd_verify}
+            "delete": cmd_delete, "status": cmd_status, "verify": cmd_verify, "honour": cmd_honour}
     sys.exit(cmds[args.cmd](args))
 
 

@@ -12,7 +12,8 @@ BG3 荣誉模式存档备份工具。用户视角的运行方式、功能与目�
 
 - `bg3-honour-backup.py` 是唯一事实源: 快照、恢复、轮转、守护循环、游戏进程检测只在这里改。`savior.py` 与 `bg3-honour-tui.py` 通过 importlib 加载它(模块名 `bk`)并替换 `bk.log` 收集日志; 前端只做展示与交互。
 - `.lsv` 解包(`lz4_decode`、`cjk_strings`)归 `bg3-save-inspect.py`, 格式事实见 [docs/lsv-format.md](docs/lsv-format.md)。`_peek`/`analyze` 目前在前端各有一份拷贝; 新增解析逻辑放进 `bg3-save-inspect.py`, 不要再加第三份。
-- `.lsv` 结构校验(`verify_lsv`, 只读文件表)归 `bg3-save-inspect.py`; 核心经 importlib 加载它做快照后校验与恢复前预检(`lsv_error`), 加载不了时跳过该项而不是拒绝正常快照.
+- `.lsv` 结构校验(`verify_lsv`)、只解指定条目(`peek_entries`)、LSF v7 只读解码(`read_lsf`)、荣誉状态(`save_honour_state` / `profile_disabled_sessions`)都归 `bg3-save-inspect.py`; 核心经 importlib 加载它(`inspector()`)做快照后校验(`lsv_error`, 测试可注入 `_VERIFY_LSV`)与荣誉状态读取, 加载不了时跳过而不是拒绝正常快照. GUI 的 `_peek` 只调 `bki.peek_entries`, 不再自己解包.
+- 角色名读 `meta.lsf` 的 `LeaderName`(LSF 正经解码), "第一串 CJK"只作解码失败时的退路. 荣誉模式被关闭 = 存档内 `DisabledSingleSave` 为真或 `DishonorDifficultySelection` 非零 GUID, 或 `PROFILE8`(`profile8.lsf`)的 `DisabledSingleSaveSessions` 列了这局的 session GUID; 守护每局只通知一次, 档案不再列它且存档内无标记时重新武装. 工具不写 `profile8.lsf`(复活功能未实现).
 - 核心、TUI、解包器只用标准库; PySide6 只出现在 `savior.py`。不引入第三方依赖。
 - 注释、日志、UI 文案用中文, 标识符用英文; 引号风格跟随所在文件(核心/TUI/解包器单引号, `savior.py` 双引号)。提交信息用英文, 遵循 Conventional Commits。
 

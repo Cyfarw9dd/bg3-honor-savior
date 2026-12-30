@@ -18,6 +18,7 @@ from datetime import datetime, timedelta
 import io
 import contextlib
 import struct
+import re
 from pathlib import Path
 
 CORE = Path(__file__).resolve().parent.parent / "bg3-honour-backup.py"
@@ -486,6 +487,42 @@ class CoreCase(unittest.TestCase):
         finally:
             os.geteuid = real
 
+
+    def test_watch_notifies_once_when_profile_lists_run(self):
+        bk, d = self.bk, self.live(b"AAA")
+        bk.snapshot(d, "t")
+        state = {"list": [SAVE.split("__")[0]]}  # 档案按 session GUID 列, 即文件夹名双下划线前的那段
+        bk.profile_disabled_sessions = lambda: list(state["list"])
+        bk.PROFILE8 = self.root / "profile8.lsf"  # 守护按档案 mtime 变化才重读: 改列表时重写临时档案
+        def set_profile(items):
+            state["list"] = items
+            bk.PROFILE8.write_bytes(b"changed" + str(time.time_ns()).encode())
+        set_profile(state["list"])
+        th = threading.Thread(target=bk.cmd_watch, args=(Namespace(interval=0.1),), daemon=True)
+        th.start(); time.sleep(0.6)
+        hits = [n for n in self.notes if "荣誉模式已被关闭" in n]
+        self.assertEqual(len(hits), 1, self.notes)
+        set_profile([]); time.sleep(0.4)
+        set_profile([SAVE.split("__")[0]]); time.sleep(0.4)
+        self.assertEqual(len([n for n in self.notes if "荣誉模式已被关闭" in n]), 2, "档案改回去再列进来要再提醒一次")
+
+    def test_watch_detects_in_save_flag_after_snapshot(self):
+        bk, d = self.bk, self.live(b"AAA")
+        bk.profile_disabled_sessions = lambda: []
+        bk.save_honour_off = lambda p: {"off": True}
+        th = threading.Thread(target=bk.cmd_watch, args=(Namespace(interval=0.1),), daemon=True)
+        th.start(); time.sleep(0.6)
+        self.assertEqual(len(bk.snapshots_for(SAVE)), 1, "首见补拍应成功")
+        self.assertEqual(len([n for n in self.notes if "荣誉模式已被关闭" in n]), 1, "快照后发现存档内标记, 只通知一次")
+
+    def test_cmd_honour_readonly(self):
+        bk = self.bk
+        bk.profile_disabled_sessions = lambda: []
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(bk.cmd_honour(Namespace(save=None)), 0)
+        self.assertIn("翠丝卡娅" in buf.getvalue() or "未找到" in buf.getvalue() or "荣誉模式" in buf.getvalue(), [True])
+
     # 维护
     def test_prune_replaced_and_stale_tmp(self):
         bk = self.bk
@@ -538,6 +575,42 @@ class LsvStructureCase(unittest.TestCase):
         self.assertIn("签名", self.bki.verify_lsv(P(b"XSPK" + data[4:])))
         self.assertRegex(self.bki.verify_lsv(P(data[: len(data) // 2])), "超出|不合法|不自洽")
 
-
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class LsfCase(unittest.TestCase):
+    """LSF v7 只读解码器: 用本机真实文件核对(只读); 没有真实文件就跳过"""
+
+    def setUp(self):
+        self.bki = _load("bki_lsf", INSPECTOR)
+        pub = Path.home() / ".local/share/Steam/steamapps/compatdata/1086940/pfx/drive_c/users/steamuser/AppData/Local/Larian Studios/Baldur's Gate 3/PlayerProfiles/Public"
+        self.profile = pub / "profile8.lsf"
+        self.lives = sorted((pub / "Savegames/Story").glob("*__HonourMode/HonourMode.lsv"))
+        if not self.profile.exists() or not self.lives:
+            self.skipTest("本机没有 BG3 档案或荣誉存档")
+
+    def test_profile_disabled_sessions(self):
+        data = self.profile.read_bytes()
+        nodes = self.bki.read_lsf(data)
+        names = [n["name"] for n in nodes]
+        self.assertIn("DisabledSingleSaveSessions", names)
+        sessions = self.bki.profile_disabled_sessions(data)
+        self.assertTrue(all(re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", s) for s in sessions), sessions)
+
+    def test_save_honour_state_matches_folder(self):
+        lsv = self.lives[-1]
+        entries = self.bki.peek_entries(lsv.read_bytes(), {"meta.lsf", "SaveInfo.json"})
+        self.assertEqual(set(entries), {"meta.lsf", "SaveInfo.json"})
+        state = self.bki.save_honour_state(entries["meta.lsf"])
+        self.assertEqual(state["session"], lsv.parent.name.split("__")[0])
+        self.assertTrue(state["leader"])
+        self.assertIn(state["single_save_disabled"], (True, False))
+        self.assertEqual(state["dishonor"], "00000000-0000-0000-0000-000000000000")
+
+    def test_rejects_garbage(self):
+        with self.assertRaises(ValueError):
+            self.bki.read_lsf(b"\x00" * 64)
+        with self.assertRaises(ValueError):
+            self.bki.read_lsf(b"LSOF" + struct.pack("<I", 6) + b"\x00" * 60)
