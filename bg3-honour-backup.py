@@ -15,7 +15,7 @@
   - 快照前等待文件"稳定"(1.5s 内大小+mtime 不变), 避免复制到半写的存档
   - 快照先写入 .tmp 再原子改名, 断电/中断不会留下坏备份
   - 快照前比对 HonourMode.lsv 的 md5, 与该存档最近一份备份相同则不新建(只刷新截图)
-  - watch 模式下发现存档消失(团灭删档)会高声提醒
+  - watch 模式下发现存档消失(团灭删档)或自动快照失败时发系统通知(notify-send)
 """
 import argparse
 import shutil
@@ -72,6 +72,20 @@ def game_running() -> bool:
     out = subprocess.run(["pgrep", "-af", "|".join(GAME_PATTERNS)],
                          capture_output=True, text=True).stdout
     return any(p and "pgrep" not in p for p in out.splitlines())
+
+
+def notify(title: str, body: str) -> bool:
+    """系统通知(notify-send → freedesktop Notifications, Plasma 原生弹窗)。
+    critical 级别在 Plasma 下常驻直到用户处理; 没装 notify-send 或没有图形会话时返回 False"""
+    exe = shutil.which("notify-send")
+    if not exe:
+        return False
+    try:
+        subprocess.run([exe, "-u", "critical", "-a", "BG3 荣誉救星", "-i", "dialog-warning",
+                        title, body], capture_output=True, timeout=5)
+        return True
+    except Exception:
+        return False
 
 
 def file_md5(path: Path) -> str | None:
@@ -166,11 +180,18 @@ def cmd_watch(args):
                 latest = snaps[-1].name if snaps else "无"
                 log(f"⚠⚠⚠ 存档 {name} 已消失(团灭删档或手动删除)! "
                     f"最近备份: {latest} — 用 restore 命令恢复")
+                if not notify("荣誉模式存档已消失",
+                              f"最近备份: {latest}。团灭或手动删除都会这样; "
+                              f"退出游戏后打开「荣誉救星」即可恢复。"):
+                    log("提示: 未安装 notify-send, 无法发系统通知")
             existed = names
             for s in saves:
                 sig = folder_signature(s)
                 if s.name in last_sig and sig != last_sig[s.name]:
-                    snapshot(s, "自动")
+                    if snapshot(s, "自动") is None:
+                        notify("自动备份失败",
+                               f"存档 {s.name} 持续写入超过 30 秒, 本次快照已放弃; "
+                               f"下一轮检测到变化会再试。")
                 last_sig[s.name] = sig
         except FileNotFoundError:
             pass
