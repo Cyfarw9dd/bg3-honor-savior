@@ -188,42 +188,47 @@ def snap_total_mb(snap):
     return total / 1e6
 
 
+def _read_json_preserving(path):
+    """读 JSON; 解析失败时把坏文件改名留证(带时间戳), 返回 None, 不静默当空"""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        bad = path.with_name(f"{path.name}.corrupt-{datetime.now():%Y%m%d-%H%M%S}")
+        try:
+            path.rename(bad)
+            _logs.append(f"{path.name} 解析失败({e}), 已改名保留为 {bad.name}")
+        except Exception:
+            pass
+        return None
+
+
 def notes_path(save_name):
     return bk.BACKUP_ROOT / save_name / "_notes.json"
 
 
 def load_notes(save_name):
-    p = notes_path(save_name)
-    if p.exists():
-        try:
-            return json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    return {}
+    return _read_json_preserving(notes_path(save_name)) or {}
 
 
 def save_notes(save_name, notes):
-    p = notes_path(save_name)
-    p.write_text(json.dumps(notes, ensure_ascii=False, indent=1), encoding="utf-8")
+    bk.write_json(notes_path(save_name), notes)  # 原子写: 中断只会留下 .tmp, 不会有半截 JSON
 
 
 def labels_path():
     return bk.BACKUP_ROOT / "_labels.json"
 
+
 def load_labels():
-    p = labels_path()
-    if p.exists():
-        try:
-            return json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    return {}
+    return _read_json_preserving(labels_path()) or {}
+
 
 def save_labels(labels):
     """只在内容变化时写盘; 守护发系统通知时读它, 把存档名换成主控角色名"""
     if labels != load_labels():
-        bk.BACKUP_ROOT.mkdir(parents=True, exist_ok=True)
-        labels_path().write_text(json.dumps(labels, ensure_ascii=False, indent=1), encoding="utf-8")
+        bk.write_json(labels_path(), labels)
+
 
 def group_label(name, char):
     """组头显示名: 主控角色名; 取不到(英文名等)就用存档名前 8 位"""
@@ -1053,9 +1058,15 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def do_delete(self):
         snap = self.current_snapshot()
-        if snap is None:
+        if snap is None or self._busy:
             return
         name, snap = snap
+        g = next((x for x in self.groups if x["name"] == name), None)
+        if name not in self.live_by_name and len(bk.snapshots_for(name)) <= 1:
+            show_failure(self, "移到回收站",
+                         f"这是「{group_label(name, g['char'] if g else '')}」仅存的一份备份, 而且这一局已经没有现场存档——"
+                         "删掉它就再也回不来了。不允许删除。")
+            return
         box = QtWidgets.QMessageBox(self)
         box.setIcon(QtWidgets.QMessageBox.Icon.Question)
         box.setWindowTitle("移到回收站")
