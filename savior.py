@@ -37,6 +37,8 @@ os.environ.setdefault("QT_QPA_PLATFORMTHEME", "kde")
 
 REFRESH_MS = 15000  # 窗口显示期间的自动刷新间隔: 列表与状态栏(游戏/守护状态)跟上现场
 
+COL_WHEN, COL_LEVEL, COL_SIZE, COL_STATE, COL_NOTE = range(5)  # 列表各列; 角色名放在组头, 行里不再重复
+
 
 # ---------- 复用核心(与 TUI 同款加载方式) ----------
 
@@ -311,6 +313,19 @@ def show_failure(parent, title, headline, detail=None):
     box.setStandardButtons(QtWidgets.QMessageBox.StandardButton.Ok)
     box.setDetailedText(detail if detail is not None else "\n".join(_logs) or "(无输出)")
     box.exec()
+
+
+class GroupTree(QtWidgets.QTreeWidget):
+    """按局分组的备份列表: 组头单击即展开/收起(点在展开箭头上由 QTreeView 自己处理, 这里不重复切换)"""
+
+    def mousePressEvent(self, event):
+        pos = event.position().toPoint()
+        index = self.indexAt(pos)
+        super().mousePressEvent(event)  # 先让 QTreeView 完成选中, 再切换展开
+        if index.isValid() and not index.parent().isValid() and pos.x() >= self.indentation():
+            item = self.itemAt(pos)
+            if item is not None:
+                item.setExpanded(not item.isExpanded())
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -1034,17 +1049,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-COL_WHEN, COL_LEVEL, COL_SIZE, COL_STATE, COL_NOTE = range(5)  # 列表各列; 角色名放在组头, 行里不再重复
-
-class GroupTree(QtWidgets.QTreeWidget):
-    """按局分组的备份列表: 组头单击即展开/收起(点在展开箭头上由 QTreeView 自己处理, 这里不重复切换)"""
-
-    def mousePressEvent(self, event):
-        pos = event.position().toPoint()
-        index = self.indexAt(pos)
-        super().mousePressEvent(event)  # 先让 QTreeView 完成选中, 再切换展开
-        if index.isValid() and not index.parent().isValid() and pos.x() >= self.indentation():
-            item = self.itemAt(pos)
-            if item is not None:
-                item.setExpanded(not item.isExpanded())
 
