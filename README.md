@@ -10,19 +10,22 @@ python3 bg3-honour-tui.py              # TUI
 python3 bg3-honour-backup.py status    # CLI: status | backup | list | restore [--id N] [--dry-run] | prune | delete --id N | watch
 ```
 
-依赖: Python 3.14+(标准库 `compression.zstd`); GUI 另需 PySide6。守护状态: `systemctl --user status bg3-honour-backup`(GUI 头部也会显示)。
+依赖: Python 3.14+(标准库 `compression.zstd`); GUI 另需 PySide6。守护状态: `systemctl --user status bg3-honour-backup`(GUI 状态栏也会显示)。
 
 ## GUI 功能
 
-- 备份列表: 存档自带 WebP 截图缩略图 + 角色/地点/大小 + **=当前** 标记(md5 比对)
+- 备份列表: 存档自带 WebP 截图缩略图 + 角色/地点/大小 + 状态列“当前存档”+ 粗体(md5 比对)
 - 详情面板: 大截图 + 元信息 + 每备份备注(存 `_notes.json`, 不污染快照本体)
-- 立即备份 / 恢复(游戏运行拦截 + `_replaced` 回收站 + md5 校验) / 删除 / 刷新
-- 托盘常驻: 关窗收进托盘, 双击托盘图标恢复显示, 托盘菜单退出
+- 立即备份 / 恢复(游戏运行拦截 + `_replaced` 回收站 + md5 校验) / 移到回收站 / 刷新
+- 托盘常驻: 关窗收进托盘, 单击托盘图标恢复显示, 托盘菜单退出
+- 状态栏常驻游戏/守护状态与备份占用; 操作成功的反馈走状态栏消息, 失败才弹框
+- 工具栏右侧 ☰ 菜单(显示状态栏、关于); 记住窗口大小、分割条与状态栏显隐(`~/.config/bg3-honor-saviorrc`)
+- 无存档或无备份时列表区显示占位页(立即备份 / 刷新), 无选中行时对应动作禁用
 - 相比 TUI 的修复: **存档被团灭删除后仍列出备份**, 可直接恢复重建(TUI 的缺口)
 
 ## 快捷键
 
-F5 刷新 · B 立即备份 · R 恢复选中 · Del 删除选中 · 双击列表项 = 恢复
+F5 刷新 · Ctrl+B 立即备份 · Ctrl+R 恢复选中 · Del 移到回收站 · 双击列表项 = 恢复(Ctrl+B / Ctrl+R 为主, 单键 B / R 仍可用)
 
 ## 架构
 

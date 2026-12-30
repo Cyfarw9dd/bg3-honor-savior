@@ -5,19 +5,19 @@
 共用同一份代码, 改动即时同步); GUI 层只做展示与交互:
   - 备份列表(带存档自带 HonourMode.WebP 截图缩略图)
   - 详情面板: 大缩略图 / 角色 / 地点 / md5 一致性 / 每备份备注(_notes.json)
-  - 立即备份 / 恢复(含游戏运行拦截与 _replaced 回收站安全确认) / 删除 / 刷新
+  - 立即备份 / 恢复(含游戏运行拦截与 _replaced 回收站安全确认) / 移到回收站 / 刷新
   - 托盘常驻: 关窗收进托盘, 托盘菜单退出
   - 修复 TUI 的已知缺口: 存档被团灭删除后仍列出备份, 可直接恢复重建
 
 运行: python3 savior.py   (或 chmod +x 后 ./savior.py)
 依赖: PySide6(系统已装 6.12) + Python 3.14+(stdlib compression.zstd)
-快捷键: F5 刷新 | B 立即备份 | R 恢复选中 | Del 删除选中
+快捷键: F5 刷新 | Ctrl+B 立即备份 | Ctrl+R 恢复选中 | Del 移到回收站 (Ctrl+B / Ctrl+R 为主, 单键 B / R 仍可用)
 """
 import hashlib
 import io
 import json
-import shutil
 import struct
+import traceback
 import subprocess
 import sys
 import time
@@ -224,197 +224,302 @@ def load_rows():
     return rows, live, bool(saves)
 
 
-def thumb_pixmap(snap, w, h):
-    """存档自带 HonourMode.WebP 截图 -> 缩放 QPixmap; 没有则返回 None"""
+def thumb_pixmap(snap, w, h, dpr=1.0):
+    """存档自带 HonourMode.WebP 截图 -> 缩放 QPixmap; 没有则返回 None.
+    dpr 为目标屏幕倍率: 位图按 dpr 放大并标记, 高分屏上不糊"""
     f = snap / "HonourMode.WebP"
     if not f.exists():
         return None
     img = QtGui.QImage(f)
     if img.isNull():
         return None
-    return QtGui.QPixmap.fromImage(img).scaled(
-        w, h, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
+    pm = QtGui.QPixmap.fromImage(img).scaled(
+        round(w * dpr), round(h * dpr),
+        QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+        QtCore.Qt.TransformationMode.SmoothTransformation)
+    pm.setDevicePixelRatio(dpr)
+    return pm
 
 
 def make_app_icon():
+    """窗口/托盘图标三级回退: 主题里的应用图标 -> 同目录 icon.png -> 主题的 view-history"""
+    icon = QtGui.QIcon.fromTheme("bg3-honor-savior")
+    if not icon.isNull():
+        return icon
     p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.png")
     if os.path.exists(p):
         return QtGui.QIcon(p)
-    pm = QtGui.QPixmap(64, 64)
-    pm.fill(QtGui.QColor("#101110"))
-    p = QtGui.QPainter(pm)
-    p.setPen(QtGui.QColor("#fff500"))
-    f = QtGui.QFont()
-    f.setPointSize(20)
-    f.setBold(True)
-    p.setFont(f)
-    p.drawText(pm.rect(), QtCore.Qt.AlignCenter, "BG3")
-    p.end()
-    return QtGui.QIcon(pm)
+    return QtGui.QIcon.fromTheme("view-history")
 
 
-def show_logs(parent, title):
-    """把本次操作收集到的 bk 日志弹窗展示(按 emoji 分级)"""
-    text = "\n".join(_logs) or "(无输出)"
-    bad = any("⚠" in m or "✋" in m for m in _logs)
+def _settings():
+    """KConfig 约定: 配置放 ~/.config/<app>rc, 不用 Qt 默认的 ~/.config/<app>/<app>.conf"""
+    path = os.path.join(
+        QtCore.QStandardPaths.writableLocation(
+            QtCore.QStandardPaths.StandardLocation.GenericConfigLocation),
+        "bg3-honor-saviorrc")
+    return QtCore.QSettings(path, QtCore.QSettings.Format.IniFormat)
+
+
+def show_failure(parent, title, headline, detail=None):
+    """失败提示框: 一句结论 + 可展开的原始输出(默认为本次收集到的 bk 日志)"""
     box = QtWidgets.QMessageBox(parent)
-    box.setIcon(QtWidgets.QMessageBox.Warning if bad else QtWidgets.QMessageBox.Information)
+    box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
     box.setWindowTitle(title)
-    box.setText(text)
-    box.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+    box.setTextFormat(QtCore.Qt.TextFormat.PlainText)  # 路径/日志里的尖括号不当富文本
+    box.setText(headline)
+    box.setStandardButtons(QtWidgets.QMessageBox.StandardButton.Ok)
+    box.setDetailedText(detail if detail is not None else "\n".join(_logs) or "(无输出)")
     box.exec()
 
 
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("BG3 荣誉模式存档备份 — 荣誉救星")
+        self._thumb_dpr = self.devicePixelRatioF()
+        self.setWindowTitle("荣誉救星")
         self.setWindowIcon(make_app_icon())
         self.resize(1040, 660)
+        geo = _settings().value("window/geometry")
+        if isinstance(geo, QtCore.QByteArray):
+            self.restoreGeometry(geo)  # 回读失败或几何损坏时保持默认尺寸
         self.rows = []
         self.live = None
         self._has_save = False
         self._notes = {}
+        self._tip_box = None
+        self._cols_sized = False
+        self._total_mb = 0.0
         self._build_ui()
         self._setup_tray()
+        self.act_show_sb.setChecked(_settings().value("ui/statusbar", True, type=bool))
         self.refresh(select_newest=True)
+        QtWidgets.QApplication.instance().aboutToQuit.connect(self._save_state)
 
     # ---------- UI 构建 ----------
 
     def _build_ui(self):
-        central = QtWidgets.QWidget()
-        self.setCentralWidget(central)
-        root = QtWidgets.QVBoxLayout(central)  # 边距/间距交给 Breeze 样式默认值
-
-        # 头部状态
-        head = QtWidgets.QGridLayout()
-        head.setHorizontalSpacing(16)
-        self.h_main = QtWidgets.QLabel("主控: …")
-        f = self.h_main.font()
-        f.setBold(True)
-        self.h_main.setFont(f)
-        self.h_game = QtWidgets.QLabel("游戏: …")
-        self.h_daemon = QtWidgets.QLabel("守护: …")
-        self.h_save = QtWidgets.QLabel("存档: …")
-        self.h_bk = QtWidgets.QLabel("备份: …")
-        head.addWidget(self.h_main, 0, 0)
-        head.addWidget(self.h_game, 0, 1)
-        head.addWidget(self.h_daemon, 0, 2)
-        head.addWidget(self.h_save, 1, 0)
-        head.addWidget(self.h_bk, 1, 1)
-        head.setColumnStretch(0, 1)
-        head.setColumnStretch(1, 1)
-        head.setColumnStretch(2, 1)
-        head.setVerticalSpacing(2)
-        root.addLayout(head)
-
-        # 工具栏(KDE 惯例: 动作带 Breeze 图标与快捷键)
+        # 工具栏(KDE 惯例: Breeze 图标 + 文字; 按钮样式跟随平台主题, 不按样式名猜)
         tb = self.addToolBar("主操作")
         tb.setMovable(False)
-        self.act_backup = self._act("document-save", "立即备份(B)", "B", self.do_backup)
-        self.act_restore = self._act("edit-undo", "恢复选中...(R)", "R", self.do_restore)
-        self.act_delete = self._act("edit-delete", "删除选中...(Del)", "Del", self.do_delete)
+        hint = self.style().styleHint(QtWidgets.QStyle.StyleHint.SH_ToolButtonStyle, None, self)
+        tb.setToolButtonStyle(QtCore.Qt.ToolButtonStyle(hint))
+        self.act_backup = self._act("backup", "立即备份", ("Ctrl+B", "B"), self.do_backup)  # Ctrl 为主, 单键为兼容保留
+        self.act_restore = self._act("document-revert", "恢复…", ("Ctrl+R", "R"), self.do_restore)  # 同上
+        self.act_delete = self._act("trash-empty", "移到回收站…",
+                                    QtGui.QKeySequence.StandardKey.Delete, self.do_delete)
         self.act_note = self._act("edit-comment", "保存备注", None, self.save_note)
-        self.act_refresh = self._act("view-refresh", "刷新(F5)", "F5", self.refresh)
-        for a in (self.act_backup, self.act_restore, self.act_delete,
-                  self.act_note, self.act_refresh):
+        self.act_refresh = self._act("view-refresh", "刷新",
+                                     QtGui.QKeySequence.StandardKey.Refresh, self.refresh)
+        self._restore_tip = self.act_restore.toolTip()
+        for a in (self.act_backup, self.act_restore, self.act_refresh, self.act_note):
             tb.addAction(a)
+        tb.addSeparator()  # 移到回收站是唯一会移除内容的动作, 单独隔在末尾
+        tb.addAction(self.act_delete)
+        spacer = QtWidgets.QWidget(tb)  # 把汉堡按钮推到工具栏最右端
+        pol = spacer.sizePolicy()
+        pol.setHorizontalPolicy(QtWidgets.QSizePolicy.Policy.Expanding)
+        spacer.setSizePolicy(pol)
+        tb.addWidget(spacer)
+        hb = QtWidgets.QToolButton(tb)
+        hb.setIcon(QtGui.QIcon.fromTheme("application-menu"))
+        hb.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+        hb.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonIconOnly)
+        hb.setText("菜单")
+        hb.setToolTip("菜单")  # 读屏与提示用; 按钮本身只显示图标
+        menu = QtWidgets.QMenu(hb)
+        self.act_show_sb = menu.addAction("显示状态栏(&A)")
+        self.act_show_sb.setCheckable(True)
+        self.act_show_sb.setChecked(True)
+        self.act_show_sb.toggled.connect(self.statusBar().setVisible)
+        menu.addSeparator()
+        menu.addAction("关于 荣誉救星").triggered.connect(lambda: QtWidgets.QMessageBox.about(
+            self, "关于 荣誉救星",
+            "<p><b>荣誉救星</b></p><p>BG3 荣誉模式存档备份工具(PySide6)</p>"))
+        hb.setMenu(menu)
+        self._hb = hb
+        tb.addWidget(hb)
+        a_menu = QtGui.QAction("菜单", self)  # F10 = KStandardShortcut::OpenMainMenu
+        a_menu.setShortcut(QtGui.QKeySequence("F10"))
+        a_menu.triggered.connect(self._open_menu)
+        self.addAction(a_menu)
 
-        # 主体: 表格 + 详情(真列排版, 替代 TUI 式手工对齐文本)
-        split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
-        self.table = QtWidgets.QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["时间", "角色", "地点", "大小", "备注"])
-        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
-        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
-        self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        # 主体: 表格 + 详情(真列排版, 替代 TUI 式手工对齐文本); 没有备份时显示占位页
+        self.split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+        self.stack = QtWidgets.QStackedWidget()
+        self.table = QtWidgets.QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["时间", "角色", "地点", "大小", "状态", "备注"])
+        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setIconSize(QtCore.QSize(96, 54))
         self.table.verticalHeader().setVisible(False)
-        self.table.horizontalHeader().setStretchLastSection(True)
-        self.table.horizontalHeader().setSectionsClickable(False)
-        self.table.horizontalHeader().setVisible(False)  # 无表头: 列对齐保留, 列名不占一行
-        for col, wdt in ((0, 190), (1, 90), (2, 70), (3, 84)):
-            self.table.horizontalHeader().resizeSection(col, wdt)
+        hdr = self.table.horizontalHeader()
+        hdr.setStretchLastSection(True)  # 备注列吃掉剩余宽度
+        hdr.setSectionsClickable(False)
+        hdr.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)  # 时间列含缩略图
+        hdr.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)  # 大小
+        # 角色/地点/状态保持 Interactive(可拖), 首次有数据时在 refresh() 里按内容定宽
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
         self.table.setWordWrap(False)
         self.table.itemSelectionChanged.connect(self._on_select)
         self.table.itemDoubleClicked.connect(lambda _item: self.do_restore())
-        split.addWidget(self.table)
+        self.stack.addWidget(self.table)
+
+        ph = QtWidgets.QWidget()
+        pv = QtWidgets.QVBoxLayout(ph)
+        pv.addStretch(1)
+        self.ph_icon = QtWidgets.QLabel()
+        self.ph_icon.setPixmap(QtGui.QIcon.fromTheme("view-history").pixmap(QtCore.QSize(96, 96)))
+        self.ph_icon.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        pv.addWidget(self.ph_icon)
+        self.ph_title = QtWidgets.QLabel("还没有备份")
+        f = self.ph_title.font()
+        f.setPointSizeF(f.pointSizeF() * 1.35)
+        f.setWeight(QtGui.QFont.Weight.DemiBold)
+        self.ph_title.setFont(f)
+        self.ph_title.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        pv.addWidget(self.ph_title)
+        self.ph_text = QtWidgets.QLabel()
+        self.ph_text.setWordWrap(True)  # 不换行的话最小宽度 = 全文宽度, 左栏拉不窄
+        self.ph_text.setAlignment(QtCore.Qt.AlignmentFlag.AlignHCenter)
+        # 说明限宽约 30 个字宽(按字体度量算, 不写像素), 超出换行
+        self.ph_text.setMaximumWidth(30 * QtGui.QFontMetrics(self.ph_text.font()).horizontalAdvance("M"))
+        text_row = QtWidgets.QHBoxLayout()  # 两侧伸缩 -> 居中. 不能给 addWidget 传对齐标志:
+        text_row.addStretch(1)              # 带对齐的项布局不按 heightForWidth 给高度, 换行文字会被裁
+        text_row.addWidget(self.ph_text)
+        text_row.addStretch(1)
+        pv.addLayout(text_row)
+        pv.addItem(QtWidgets.QSpacerItem(  # 说明与按钮之间隔一行, 比行距大
+            0, QtGui.QFontMetrics(self.ph_text.font()).lineSpacing(),
+            QtWidgets.QSizePolicy.Policy.Minimum, QtWidgets.QSizePolicy.Policy.Minimum))
+        self.ph_btn = QtWidgets.QPushButton()
+        self.ph_btn.clicked.connect(self._placeholder_action)
+        btn_row = QtWidgets.QHBoxLayout()  # 两侧伸缩: 按钮保持自然宽度并居中, 不横贯整栏
+        btn_row.addStretch(1)
+        btn_row.addWidget(self.ph_btn)
+        btn_row.addStretch(1)
+        pv.addLayout(btn_row)
+        pv.addStretch(1)
+        self.stack.addWidget(ph)
+        self.split.addWidget(self.stack)
 
         detail = QtWidgets.QWidget()
         dv = QtWidgets.QVBoxLayout(detail)
         self.d_thumb = QtWidgets.QLabel("(无截图)")
         self.d_thumb.setAlignment(QtCore.Qt.AlignCenter)
         self.d_thumb.setMinimumSize(320, 180)
-        self.d_thumb.setFrameShape(QtWidgets.QFrame.StyledPanel)  # 主题化边框
         dv.addWidget(self.d_thumb)
-        # 详情: 标签-值 表单(KDE 惯例, 不用连接符串词)
+        # 详情: 标签-值 表单(KDE 惯例, 不用连接符串词); 间距交给样式默认值
         self.d_vals = {}
         form = QtWidgets.QFormLayout()
-        form.setHorizontalSpacing(12)
+        # 值列吃掉整列宽度(Breeze 默认只给 sizeHint 宽, 换行的值标签会被裁成一行高)
+        form.setFieldGrowthPolicy(QtWidgets.QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         for key in ("时间", "角色", "地点", "大小", "状态", "编号"):
             v = QtWidgets.QLabel("—")
             v.setWordWrap(True)
             self.d_vals[key] = v
             form.addRow(key + ":", v)
+        self.d_live = QtWidgets.QLabel("—")  # 现场存档不属于任何一份备份, 单独一行
+        self.d_live.setWordWrap(True)
+        form.addRow("现场存档:", self.d_live)
         dv.addLayout(form)
         self.d_path = QtWidgets.QLabel("")
         self.d_path.setWordWrap(True)
-        self.d_path.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
-        fpath = self.d_path.font()
-        fpath.setPointSize(max(8, fpath.pointSize() - 1))
-        self.d_path.setFont(fpath)
+        self.d_path.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.d_path.setFont(QtGui.QFontDatabase.systemFont(
+            QtGui.QFontDatabase.SystemFont.SmallestReadableFont))
         dv.addWidget(self.d_path)
         dv.addWidget(QtWidgets.QLabel("备注:"))
         self.d_note = QtWidgets.QPlainTextEdit()
-        self.d_note.setPlaceholderText("给这个备份留一句话(如: 打最终战前 / 拿到铭盾后)…")
-        self.d_note.setMaximumHeight(64)
+        self.d_note.setPlaceholderText("给这个备份留一句话(如: 打最终战前 / 拿到铭盾后)")
+        # 可视高度 = 3 行 + 边框 + 文档边距(少算 documentMargin 会裁掉第 3 行底边)
+        self.d_note.setMaximumHeight(
+            3 * QtGui.QFontMetrics(self.d_note.font()).lineSpacing()
+            + 2 * (self.d_note.frameWidth() + self.d_note.document().documentMargin()))
         dv.addWidget(self.d_note)
         dv.addStretch(1)
         detail_scroll = QtWidgets.QScrollArea()  # 溢出走滚动条, 杜绝控件叠压
         detail_scroll.setWidgetResizable(True)
         detail_scroll.setWidget(detail)
-        detail_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
-        split.addWidget(detail_scroll)
-        split.setStretchFactor(0, 1)
-        split.setStretchFactor(1, 1)
-        split.setSizes([560, 460])
-        root.addWidget(split, 1)
+        detail_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self.split.addWidget(detail_scroll)
+        self.split.setStretchFactor(0, 1)
+        self.split.setStretchFactor(1, 1)
+        self.split.setSizes([560, 460])
+        st = _settings().value("window/splitter")
+        if isinstance(st, QtCore.QByteArray):
+            self.split.restoreState(st)  # 回读失败则保持上面的默认
+        self.setCentralWidget(self.split)  # 列表/详情直接贴住工具栏与状态栏
 
-        # 事件(动作已在工具栏里挂好 triggered + shortcut)
-
-        self.statusBar().showMessage(
-            "提示：F5 刷新，B 立即备份，R 恢复，Del 删除；双击列表项恢复；关窗收进托盘")
+        # 状态栏: 左侧留给临时消息, 永久部件常驻右端(图标用 dialog-ok/dialog-warning: 灰色对勾/橙色三角;
+        # 主题里的 state-ok/state-warning 是云朵形状, 像同步状态)
+        sb = self.statusBar()
+        self.s_save, self.s_save_i, self.s_save_t = self._status_item("dialog-warning")
+        self.s_game, self.s_game_i, self.s_game_t = self._status_item("dialog-ok")
+        self.s_daemon, self.s_daemon_i, self.s_daemon_t = self._status_item("dialog-ok")
+        self.s_count = QtWidgets.QLabel()
+        for w in (self.s_save, self.s_game, self.s_daemon, self.s_count):
+            sb.addPermanentWidget(w)
 
     def _act(self, icon_name, text, shortcut, slot):
+        """建动作: 主题图标 + 标签 + 快捷键, 提示为 '标签 (快捷键)'.
+        shortcut 可为 None / 字符串 / (主快捷键, 兼容保留的单键) 这样的序列 / QKeySequence.StandardKey"""
         a = QtGui.QAction(QtGui.QIcon.fromTheme(icon_name), text, self)
-        if shortcut:
-            a.setShortcut(QtGui.QKeySequence(shortcut))
+        if isinstance(shortcut, QtGui.QKeySequence.StandardKey):
+            keys = QtGui.QKeySequence.keyBindings(shortcut)
+        elif shortcut is not None:
+            keys = [QtGui.QKeySequence(k) for k in (shortcut if isinstance(shortcut, (tuple, list)) else (shortcut,))]  # 序列: 单键为兼容保留, 第一个进提示
+        else:
+            keys = []
+        if keys:
+            a.setShortcuts(keys)
+        key = a.shortcut().toString(QtGui.QKeySequence.SequenceFormat.NativeText)
+        a.setToolTip(f"{text} ({key})" if key else text)
         a.triggered.connect(slot)
         return a
+
+    def _status_item(self, icon_name):
+        """状态栏永久部件: 16px 主题图标 + 文字; 返回 (部件, 图标, 文字)"""
+        widget = QtWidgets.QWidget()
+        lay = QtWidgets.QHBoxLayout(widget)
+        lay.setContentsMargins(0, 0, 0, 0)
+        icon_label = QtWidgets.QLabel()
+        icon_label.setPixmap(QtGui.QIcon.fromTheme(icon_name).pixmap(QtCore.QSize(16, 16)))
+        text_label = QtWidgets.QLabel()
+        lay.addWidget(icon_label)
+        lay.addWidget(text_label)
+        return widget, icon_label, text_label
 
     def _setup_tray(self):
         self.tray = None
         if not QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
             return
         self.tray = QtWidgets.QSystemTrayIcon(make_app_icon(), self)
-        menu = QtWidgets.QMenu()
-        a_show = QtGui.QAction("显示主窗口", menu)
-        a_backup = QtGui.QAction("立即备份", menu)
-        a_quit = QtGui.QAction("退出", menu)
+        self.tray.setToolTip("荣誉救星")
+        menu = QtWidgets.QMenu(self)  # 带 parent, 防止被回收
+        a_show = QtGui.QAction(QtGui.QIcon.fromTheme("window-restore"), "显示主窗口", menu)
+        a_quit = QtGui.QAction(QtGui.QIcon.fromTheme("application-exit"), "退出(&Q)", self)
+        # 标准键在缺平台主题的环境里可能为空; setShortcuts([]) 会静默丢掉快捷键, 所以兜底
+        a_quit.setShortcuts(QtGui.QKeySequence.keyBindings(QtGui.QKeySequence.StandardKey.Quit)
+                            or [QtGui.QKeySequence("Ctrl+Q")])
+        a_quit.setToolTip(f"退出 ({a_quit.shortcut().toString(QtGui.QKeySequence.SequenceFormat.NativeText)})")
         a_show.triggered.connect(self._show_window)
-        a_backup.triggered.connect(self.do_backup)
         a_quit.triggered.connect(QtWidgets.QApplication.instance().quit)
         menu.addAction(a_show)
-        menu.addAction(a_backup)
+        menu.addAction(self.act_backup)  # 复用工具栏动作: 同图标/快捷键/禁用状态
         menu.addSeparator()
+        self.addAction(a_quit)  # 快捷键要挂在主窗口上下文才会触发, 只挂在未显示的菜单上无效
         menu.addAction(a_quit)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._tray_activated)
         self.tray.show()
 
     def _tray_activated(self, reason):
-        if reason == QtWidgets.QSystemTrayIcon.DoubleClick:
+        # Plasma 左键发 Trigger 再发 Trigger(不是 DoubleClick), 两种都接
+        if reason in (QtWidgets.QSystemTrayIcon.ActivationReason.Trigger,
+                      QtWidgets.QSystemTrayIcon.ActivationReason.DoubleClick):
             self._show_window()
 
     def _show_window(self):
@@ -422,10 +527,32 @@ class MainWindow(QtWidgets.QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def _save_state(self):
+        st = _settings()
+        st.setValue("window/geometry", self.saveGeometry())
+        st.setValue("window/splitter", self.split.saveState())
+        st.setValue("ui/statusbar", self.act_show_sb.isChecked())
+
+    def _open_menu(self):
+        self._hb.showMenu()
+
+    def _placeholder_action(self):
+        self.do_backup() if self._has_save else self.refresh()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.devicePixelRatioF() != self._thumb_dpr:
+            self.refresh()  # 首次 refresh 在显示之前, 显示时才知道真实倍率
+
+    def event(self, e):
+        if e.type() == QtCore.QEvent.Type.DevicePixelRatioChange:
+            QtCore.QTimer.singleShot(0, self.refresh)  # 拖到不同倍率的屏幕后整表重画; 延后避免事件处理中重入
+        return super().event(e)
+
     def closeEvent(self, event):
+        self._save_state()  # 关窗收进托盘时不经过 aboutToQuit, 几何要在这里存
         if self.tray is not None and self.tray.isVisible():
             self.hide()
-            self.tray.showMessage("荣誉救星", "已收进托盘 — 双击托盘图标恢复显示")
             event.ignore()
         else:
             event.accept()
@@ -433,12 +560,15 @@ class MainWindow(QtWidgets.QMainWindow):
     # ---------- 数据与展示 ----------
 
     def refresh(self, select_newest=False):
+        self._thumb_dpr = self.devicePixelRatioF()
+        old_i = self.current_row()
+        old_key = self.rows[old_i] if old_i is not None else None  # 刷新前选中的那份
         self.rows, self.live, self._has_save = load_rows()
         cur = self.current_row()
-        self._rebuild_header()
         self._notes_by_name = {}
         self.table.setRowCount(len(self.rows))
         live_md5 = self.live["md5"] if self.live else None
+        self._total_mb = 0.0
         for i, (name, snap) in enumerate(self.rows):
             f = snap / "HonourMode.lsv"
             if f.exists():
@@ -451,54 +581,91 @@ class MainWindow(QtWidgets.QMainWindow):
                 mb = snap_total_mb(snap)
             except Exception:
                 mb = 0.0
+            self._total_mb += mb
             notes = self._notes_by_name.setdefault(name, load_notes(name))
+            is_cur = md5 is not None and md5 == live_md5
             cells = [QtWidgets.QTableWidgetItem(when),
                      QtWidgets.QTableWidgetItem(char or "—"),
                      QtWidgets.QTableWidgetItem(level_zh(level) or "—"),
                      QtWidgets.QTableWidgetItem(f"{mb:.1f} MB"),
+                     QtWidgets.QTableWidgetItem("当前存档" if is_cur else "—"),
                      QtWidgets.QTableWidgetItem(notes.get(snap.name, ""))]
-            cells[3].setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
-            pm = thumb_pixmap(snap, 96, 54)
+            cells[3].setTextAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
+            pm = thumb_pixmap(snap, 96, 54, self._thumb_dpr)
             if pm is not None:
                 cells[0].setIcon(QtGui.QIcon(pm))
-            is_cur = md5 is not None and md5 == live_md5
             for col, it in enumerate(cells):
                 if is_cur:
                     font = it.font()
                     font.setBold(True)
                     it.setFont(font)
-                    it.setForeground(QtGui.QBrush(self.palette().link()))
                 self.table.setItem(i, col, it)
+        if self.rows and not self._cols_sized:
+            # 首次有数据时按内容定宽一次; 之后不再调用, 用户拖过的列宽不会被覆盖
+            self.table.horizontalHeader().resizeSections(
+                QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+            self._cols_sized = True
         if len(self.rows) > 0 and (select_newest or cur is None):
             self.table.selectRow(len(self.rows) - 1 if select_newest else 0)
         elif cur is not None and cur < len(self.rows):
             self.table.selectRow(cur)
+        # 同一行重选时表格不发选择信号, 详情要在这里无条件刷新; 备注框只在选中的仍是
+        # 刷新前那一份时才保留(不覆盖正在输入的内容), 行号相同但已换成别的备份时照常重载
+        i = self.current_row()
+        self._on_select(keep_note=(old_key is not None and i is not None
+                                   and self.rows[i] == old_key))
+        self._refresh_status()
+        self._update_actions()
+        if self._has_save:
+            self.ph_text.setText("点击“立即备份”保存当前的荣誉模式存档。")
+            self.ph_btn.setText("立即备份")
+            self.ph_btn.setIcon(QtGui.QIcon.fromTheme("backup"))
         else:
-            self._on_select()
+            self.ph_text.setText("未找到荣誉模式存档。启动游戏并开始荣誉模式后, 点“刷新”重新检测。")
+            self.ph_btn.setText("刷新")
+            self.ph_btn.setIcon(QtGui.QIcon.fromTheme("view-refresh"))
+        self.stack.setCurrentIndex(0 if self.rows else 1)
 
-    def _rebuild_header(self):
-        if self.live:
-            self.h_main.setText(
-                f"主控: {self.live['char'] or '?'}    地点: {level_zh(self.live['level']) or '?'}")
-            self.h_save.setText(
-                f"存档写入: {fmt_when(self.live['mtime'])} ({self.live['size']/1e6:.1f}MB)")
-        else:
-            self.h_main.setText("主控: (未找到存档 — 团灭后被删? 可从下方备份恢复)")
-            self.h_save.setText("存档: 无")
+    def _refresh_status(self):
+        """状态栏永久部件 + 详情面板的现场存档行; 计数用本次 refresh() 循环里累加的值"""
         run = game_running_cached()
-        self.h_game.setText("游戏: 运行中(恢复需先退出) 🎮" if run else "游戏: 未运行")
-        total_mb = sum(snap_total_mb(p) for _, p in self.rows) if self.rows else 0
-        self.h_bk.setText(f"备份: {len(self.rows)} 份, 共 {total_mb:.0f}MB (上限 {bk.KEEP} 份)")
-        self.h_daemon.setText(
-            "守护: 运行中 ✓" if daemon_active()
-            else "守护: 未运行 (systemctl --user start bg3-honour-backup)")
+        daemon = daemon_active()
+        self.s_game_i.setPixmap(QtGui.QIcon.fromTheme(
+            "dialog-warning" if run else "dialog-ok").pixmap(QtCore.QSize(16, 16)))
+        self.s_game_t.setText("游戏运行中, 无法恢复" if run else "游戏未运行")
+        self.s_daemon_i.setPixmap(QtGui.QIcon.fromTheme(
+            "dialog-ok" if daemon else "dialog-warning").pixmap(QtCore.QSize(16, 16)))
+        self.s_daemon_t.setText("守护运行中" if daemon else "守护未运行")
+        self.s_daemon.setToolTip("" if daemon else "systemctl --user start bg3-honour-backup")
+        self.s_count.setText(f"备份: {len(self.rows)} 份, 共 {self._total_mb:.0f} MB (上限 {bk.KEEP} 份)")
+        self.s_save.setVisible(not self._has_save)
+        # 没有备份时不再说"可从备份恢复", 与占位页文案一致
+        self.s_save_t.setText("未找到游戏存档, 可从备份恢复" if self.rows else "未找到游戏存档")
+        if self.live:
+            lv = self.live
+            self.d_live.setText(
+                f"{lv['char'] or '?'} · {level_zh(lv['level']) or '?'} · "
+                f"{fmt_when(lv['mtime'])} · {lv['size']/1e6:.1f} MB")
+        else:
+            self.d_live.setText("未找到")
 
     def current_row(self):
         i = self.table.currentRow()
         return i if 0 <= i < len(self.rows) else None
 
-    def _on_select(self):
+    def _update_actions(self):
+        """按选中行/存档/游戏状态启用动作; 无选中行时恢复、移到回收站、保存备注一并禁用"""
+        has = self.current_row() is not None
+        run = game_running_cached()
+        self.act_backup.setEnabled(self._has_save)
+        self.act_restore.setEnabled(has and not run)
+        self.act_delete.setEnabled(has)
+        self.act_note.setEnabled(has)
+        self.act_restore.setToolTip("游戏运行中, 无法恢复; 请先退出游戏" if (has and run) else self._restore_tip)
+
+    def _on_select(self, keep_note=False):
         i = self.current_row()
+        self._update_actions()  # 无选中行时下面会提前 return, 所以放在开头
         if i is None:
             self.d_thumb.clear()
             self.d_thumb.setText("(无截图)")
@@ -508,7 +675,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.d_note.setPlainText("")
             return
         name, snap = self.rows[i]
-        pm = thumb_pixmap(snap, 400, 225)
+        pm = thumb_pixmap(snap, 400, 225, self._thumb_dpr)
         if pm is not None:
             self.d_thumb.setPixmap(pm)
         else:
@@ -530,71 +697,146 @@ class MainWindow(QtWidgets.QMainWindow):
         self.d_vals["状态"].setText("当前存档内容" if is_cur else "—")
         self.d_vals["编号"].setText(f"{i+1} / {len(self.rows)}")
         self.d_path.setText(str(snap))
-        self._notes = load_notes(name)
-        self.d_note.setPlainText(self._notes.get(snap.name, ""))
+        if not keep_note:
+            self._notes = load_notes(name)
+            self.d_note.setPlainText(self._notes.get(snap.name, ""))
+
+    def _notify(self, text, msec=5000):
+        """临时提示: 状态栏可见时走状态栏消息, 否则弹一个复用的非模态提示框"""
+        sb = self.statusBar()
+        if not sb.isHidden():
+            sb.showMessage(text, msec)
+            return
+        if self._tip_box is None:
+            self._tip_box = QtWidgets.QMessageBox(self)
+            self._tip_box.setModal(False)  # 默认是模态的; 不改的话 show() 后主窗口快捷键失效
+            self._tip_box.setIcon(QtWidgets.QMessageBox.Icon.Information)
+            self._tip_box.setWindowTitle("荣誉救星")
+            self._tip_box.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+            self._tip_box.setStandardButtons(QtWidgets.QMessageBox.StandardButton.Ok)
+        self._tip_box.setText(text)
+        self._tip_box.show()
+        self._tip_box.raise_()
 
     # ---------- 操作 ----------
 
     def do_backup(self):
-        if not bk.honour_saves():
-            QtWidgets.QMessageBox.warning(self, "立即备份", "未找到荣誉模式存档, 无可备份")
-            return
         _logs.clear()
+        if not bk.honour_saves():
+            show_failure(self, "立即备份", "没有找到荣誉模式存档, 没有可备份的内容。")
+            return
+        before = {p for s in bk.honour_saves() for p in bk.snapshots_for(s.name)}
         self.statusBar().showMessage("正在备份(等待存档稳定)…")
-        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        error = None
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
         try:
             bk.cmd_backup(Namespace())
+        except Exception as exc:
+            error = (f"备份时出错: {exc}", traceback.format_exc() + "\n".join(_logs))
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
-        show_logs(self, "备份结果")
+        if error is not None:
+            show_failure(self, "立即备份", *error)
+            return
+        self.statusBar().clearMessage()
         self.refresh(select_newest=True)
-        self.statusBar().showMessage("就绪")
+        # cmd_backup 的返回值不可靠(快照超时放弃时仍返回 0), 以快照目录的前后差判断成败
+        if {p for _, p in self.rows} - before:
+            return  # 新行出现并选中即反馈, 不弹框
+        if any("跳过" in m for m in _logs):
+            self._notify("刚刚已生成过同一秒的备份, 未重复创建")
+            return
+        if not bk.honour_saves():
+            show_failure(self, "立即备份", "没有找到荣誉模式存档, 没有可备份的内容。")
+        elif any("持续写入超时" in m for m in _logs):
+            show_failure(self, "立即备份",
+                         "没有生成新的备份。存档持续写入超过 30 秒, 等游戏保存结束后再试一次。")
+        else:
+            show_failure(self, "立即备份",
+                         "没有生成新的备份。" + (_logs[-1] if _logs else ""))
 
     def do_restore(self):
         i = self.current_row()
         if i is None:
-            self.statusBar().showMessage("先在左侧选择要恢复的备份")
+            return
+        if game_running_cached():
+            self._notify("游戏运行中, 无法恢复; 请先退出游戏")
             return
         name, snap = self.rows[i]
         idx = [k for k, p in enumerate(bk.snapshots_for(name), 1) if p == snap]
         if not idx:
-            QtWidgets.QMessageBox.warning(self, "恢复", "备份索引异常, 请刷新后重试")
+            show_failure(self, "恢复备份", "备份索引异常, 请刷新后重试")
             return
-        warn = ""
-        if game_running_cached():
-            warn = "\n⚠ BG3 正在运行, 恢复会被拦截, 先退出游戏!"
-        btn = QtWidgets.QMessageBox.question(
-            self, "恢复确认",
-            f"恢复备份 {snap.name} ?\n当前存档会移入回收站(_replaced), 恢复后 md5 校验。{warn}",
-            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-            QtWidgets.QMessageBox.No)
-        if btn != QtWidgets.QMessageBox.Yes:
+        # 核心只按 saves[0](没有存档时按备份区目录名排序的最后一个)决定写到哪个存档文件夹,
+        # GUI 只传相对序号; 目标与所选备份不一致时不进入确认框
+        saves = bk.honour_saves()
+        target = saves[0].name if saves else (
+            sorted(d.name for d in bk.BACKUP_ROOT.iterdir() if d.is_dir())[-1]
+            if bk.BACKUP_ROOT.is_dir() else None)
+        if target != name:
+            show_failure(self, "恢复备份",
+                         f"所选备份属于存档 {name}, 但恢复只会写入存档 {target}; 已取消, 没有改动任何文件。")
+            return
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Icon.Warning)  # 即将覆盖现场存档
+        box.setWindowTitle("恢复备份")
+        box.setText(f"恢复备份 {snap.name}？")
+        box.setInformativeText(
+            "当前存档会先移入 _replaced 回收站, 恢复后校验 md5。" if self._has_save
+            else "现场没有荣誉模式存档, 会用这份备份重建存档文件夹, 恢复后校验 md5。")
+        if not self._confirm(box, "恢复", "document-revert"):
             return
         _logs.clear()
         self.statusBar().showMessage("正在恢复(移动+复制+校验)…")
-        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        error = None
+        rc = 1
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
         try:
-            bk.cmd_restore(Namespace(id=None, num=idx[0], dry_run=False))
+            rc = bk.cmd_restore(Namespace(id=None, num=idx[0], dry_run=False))
+        except Exception as exc:
+            error = (f"恢复时出错: {exc}", traceback.format_exc() + "\n".join(_logs))
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
-        show_logs(self, "恢复结果")
-        self.refresh(select_newest=True)
-        self.statusBar().showMessage("就绪")
+        if error is not None:
+            show_failure(self, "恢复备份", *error)
+            return
+        self.statusBar().clearMessage()
+        if rc == 0:
+            self.refresh()  # 保留选中行, 被恢复的那行按状态列显示为当前存档
+            self._notify("若游戏里的存档列表没有刷新, 重启一次游戏", 10000)
+            return
+        if any("⚠" in m for m in _logs):  # 核心的 md5 校验失败
+            show_failure(self, "恢复备份",
+                         "恢复后的存档与备份不一致(md5 校验失败)。请先不要启动游戏, 原存档在备份区的 _replaced 目录。")
+        else:
+            show_failure(self, "恢复备份", "恢复没有完成。" + (_logs[-1] if _logs else ""))
+
+    def _confirm(self, box, ok_text, ok_icon):
+        """给 box 装上 [ok_text][取消] 两个按钮并 exec; 只有确实点了前者才返回 True(默认与 Esc 都是取消)"""
+        b_ok = box.addButton(ok_text, QtWidgets.QMessageBox.ButtonRole.YesRole)
+        b_ok.setIcon(QtGui.QIcon.fromTheme(ok_icon))
+        b_cancel = box.addButton("取消", QtWidgets.QMessageBox.ButtonRole.NoRole)
+        b_cancel.setIcon(self.style().standardIcon(QtWidgets.QStyle.StandardPixmap.SP_DialogCancelButton))
+        box.setDefaultButton(b_cancel)
+        box.setEscapeButton(b_cancel)
+        box.exec()
+        return box.clickedButton() is b_ok
 
     def do_delete(self):
         i = self.current_row()
         if i is None:
-            self.statusBar().showMessage("先在左侧选择要删除的备份")
             return
         name, snap = self.rows[i]
-        btn = QtWidgets.QMessageBox.question(
-            self, "删除确认",
-            f"删除备份 {snap.name} ?\n(不可恢复)",
-            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-            QtWidgets.QMessageBox.No)
-        if btn != QtWidgets.QMessageBox.Yes:
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Icon.Question)
+        box.setWindowTitle("移到回收站")
+        box.setText(f"把备份 {snap.name} 移到回收站？")  # 可从回收站找回, 不写"无法撤销"
+        if not self._confirm(box, "移到回收站", "trash-empty"):
             return
-        shutil.rmtree(snap, ignore_errors=True)
+        if not QtCore.QFile.moveToTrash(str(snap)):
+            show_failure(self, "移到回收站",
+                         f"无法把备份 {snap.name} 移到回收站。备份没有被改动, 请稍后重试。")
+            return
         notes = load_notes(name)
         notes.pop(snap.name, None)
         save_notes(name, notes)
@@ -614,12 +856,15 @@ class MainWindow(QtWidgets.QMainWindow):
             notes.pop(snap.name, None)
         save_notes(name, notes)
         self._notes = notes
-        self.statusBar().showMessage(f"备注已保存: {snap.name}")
+        self.table.item(i, 5).setText(text)  # 备注列立即反映, 不再弹状态栏消息
 
 
 def main():
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName("bg3-honor-savior")
+    # Qt 在平台层(xcb 的 _NET_WM_NAME、wayland 的 xdg_toplevel.title)把显示名以 " — <显示名>" 追加到
+    # 不以它结尾的标题上(windowHandle().title() 看不到这一步); 两者用同一个名字, 标题栏才只有 "荣誉救星"
+    app.setApplicationDisplayName("荣誉救星")
     QtGui.QGuiApplication.setDesktopFileName("bg3-honor-savior")  # 任务栏正确分组
     app.setQuitOnLastWindowClosed(False)  # 关窗收托盘, 退出走托盘菜单
     win = MainWindow()
