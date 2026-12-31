@@ -585,7 +585,7 @@ class LsfCase(unittest.TestCase):
 
     def setUp(self):
         self.bki = _load("bki_lsf", INSPECTOR)
-        pub = Path.home() / ".local/share/Steam/steamapps/compatdata/1086940/pfx/drive_c/users/steamuser/AppData/Local/Larian Studios/Baldur's Gate 3/PlayerProfiles/Public"
+        pub = _load("bk_lsf", CORE).SAVES_DIR.parent.parent  # 跟着核心的库发现走, 游戏装在别的库也能测到
         self.profile = pub / "profile8.lsf"
         self.lives = sorted((pub / "Savegames/Story").glob("*__HonourMode/HonourMode.lsv"))
         if not self.profile.exists() or not self.lives:
@@ -614,3 +614,40 @@ class LsfCase(unittest.TestCase):
             self.bki.read_lsf(b"\x00" * 64)
         with self.assertRaises(ValueError):
             self.bki.read_lsf(b"LSOF" + struct.pack("<I", 6) + b"\x00" * 60)
+
+
+class SavesDirCase(unittest.TestCase):
+    """存档目录解析: BG3_SAVES_DIR > libraryfolders.vdf 里装着 1086940 的库 > 默认库"""
+
+    VDF = ('"libraryfolders"\n{\n\t"0"\n\t{\n\t\t"path"\t\t"/home/a/.local/share/Steam"\n\t\t"apps"\n\t\t{\n\t\t\t"570"\t\t"1"\n\t\t}\n\t}\n'
+           '\t"1"\n\t{\n\t\t"path"\t\t"/games/SteamLibrary"\n\t\t"apps"\n\t\t{\n\t\t\t"1086940"\t\t"128892234567"\n\t\t}\n\t}\n}\n')
+    REL = ("steamapps/compatdata/1086940/pfx/drive_c/users/steamuser/AppData/Local/Larian Studios/"
+           "Baldur's Gate 3/PlayerProfiles/Public/Savegames/Story")
+
+    def setUp(self):
+        self.bk = _load("bk_savesdir", CORE)
+        self.home = Path(tempfile.mkdtemp(prefix="bk-paths-"))
+        (self.home / ".local/share/Steam/steamapps").mkdir(parents=True)
+        self.vdf = self.home / ".local/share/Steam/steamapps/libraryfolders.vdf"
+        os.environ.pop("BG3_SAVES_DIR", None)  # 真实环境里若设了变量会串进用例
+
+    def tearDown(self):
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def test_env_var_wins(self):
+        self.vdf.write_text(self.VDF)
+        self.assertEqual(self.bk._saves_dir(env="/elsewhere/Story", vdf=self.vdf, home=self.home), Path("/elsewhere/Story"))
+        os.environ["BG3_SAVES_DIR"] = "/from/env"
+        self.assertEqual(self.bk._saves_dir(vdf=self.vdf, home=self.home), Path("/from/env"))
+
+    def test_library_holding_the_game_wins_over_default(self):
+        self.vdf.write_text(self.VDF)
+        self.assertEqual(self.bk._saves_dir(vdf=self.vdf, home=self.home), Path("/games/SteamLibrary") / self.REL)
+
+    def test_falls_back_to_default_library(self):
+        default = self.home / ".local/share/Steam" / self.REL
+        self.assertEqual(self.bk._saves_dir(vdf=self.vdf, home=self.home), default)  # 清单不存在
+        self.vdf.write_text(self.VDF.replace("1086940", "440"))
+        self.assertEqual(self.bk._saves_dir(vdf=self.vdf, home=self.home), default)  # 清单里没有这个游戏
+        self.vdf.write_text('"libraryfolders"\n{\n\t"0"\n\t{\n\t\t"path"\t\t"/games/SteamLibrary"\n\t\t"apps"\n\t\t{\n\t\t\t"1086940"\t\t"1"\n\t\t}\n\t}\n}\n')
+        self.assertEqual(self.bk._saves_dir(vdf=self.vdf, home=self.home), Path("/games/SteamLibrary") / self.REL)  # 单库、后面没有下一个 "path" 时要匹配到结尾

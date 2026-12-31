@@ -21,10 +21,12 @@
   - 快照前比对 HonourMode.lsv 的 md5, 与该存档最近一份备份相同则不新建(只刷新截图)
   - watch 模式下发现存档消失(团灭删档)或自动快照失败时发系统通知(notify-send)
   - 荣誉模式被关闭(存档内 DisabledSingleSave 为真, 或档案 profile8.lsf 列进 DisabledSingleSaveSessions)只通知一次
+  - 存档目录: 环境变量 BG3_SAVES_DIR > Steam 库清单 libraryfolders.vdf 里装着 1086940 的库 > 默认库 ~/.local/share/Steam
 """
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -32,11 +34,34 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-SAVES_DIR = Path(
-    "/home/tallneck/.local/share/Steam/steamapps/compatdata/1086940/"
-    "pfx/drive_c/users/steamuser/AppData/Local/Larian Studios/"
-    "Baldur's Gate 3/PlayerProfiles/Public/Savegames/Story"
-)
+
+def _saves_dir(env: str | None = None, vdf: Path | None = None, home: Path | None = None) -> Path:
+    """存档目录 Story/: 环境变量 BG3_SAVES_DIR > 装着 1086940 的 Steam 库 > 默认库.
+
+    Proton 前缀 compatdata/1086940 跟着游戏所在的库走, 所以先读 libraryfolders.vdf, 不假定默认库.
+    参数只是给测试替换用的, 平时不传"""
+    if env is None:
+        env = os.environ.get("BG3_SAVES_DIR")
+    if env:
+        return Path(env)
+    if home is None:
+        home = Path.home()
+    rel = Path("steamapps/compatdata/1086940/pfx/drive_c/users/steamuser/AppData/Local/Larian Studios/"
+               "Baldur's Gate 3/PlayerProfiles/Public/Savegames/Story")
+    if vdf is None:
+        vdf = home / ".local/share/Steam/steamapps/libraryfolders.vdf"
+    try:
+        text = vdf.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    # 每个库一段: "path" "…" { … "apps" { "appid" "大小" … } … }; 取装了 1086940 的第一个库
+    for m in re.finditer(r'"path"\s+"([^"]+)"(.*?)(?="path"\s+"|\Z)', text, re.S):
+        if re.search(r'"1086940"\s+"', m.group(2)):
+            return Path(m.group(1).replace("\\\\", "\\")) / rel
+    return home / ".local/share/Steam" / rel
+
+
+SAVES_DIR = _saves_dir()
 BACKUP_ROOT = Path.home() / "backups/bg3-honour"
 PROFILE8 = SAVES_DIR.parent.parent / "profile8.lsf"  # 玩家档案: 荣誉模式被关闭的 session 记在它的 DisabledSingleSaveSessions 里
 ZERO_GUID = "00000000-0000-0000-0000-000000000000"

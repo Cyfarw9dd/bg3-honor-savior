@@ -138,6 +138,35 @@ class GuiCase(unittest.TestCase):
         w._auto_refresh()
         self.assertEqual(w.d_note.toPlainText(), "正在输入、还没保存的备注")
 
+    def test_typed_note_saves_itself(self):
+        w = self.window()
+        row = w.tree.topLevelItem(0).child(0)
+        w.tree.setCurrentItem(row); app().processEvents()
+        w.d_note.setPlainText("打最终战前")  # 停止输入后由定时器自动保存
+        self.assertTrue(w._note_timer.isActive(), "输入后应启动自动保存定时器")
+        w.tree.setCurrentItem(w.tree.topLevelItem(0))  # 定时器还没到就切到组头: 立刻保存, 不能丢
+        app().processEvents()
+        snap = bk.snapshots_for(SAVE)[0]
+        self.assertEqual(savior.load_notes(SAVE), {snap.name: "打最终战前"})
+        self.assertEqual(row.text(savior.COL_NOTE), "打最终战前", "列表备注列同步")
+        self.assertEqual(w.d_note.toPlainText(), "", "切到组头后备注框清空")
+        self.assertFalse(w._note_dirty)
+        w.tree.setCurrentItem(row); app().processEvents()  # 切回: 加载已有备注不算输入
+        self.assertEqual(w.d_note.toPlainText(), "打最终战前")
+        self.assertFalse(w._note_timer.isActive(), "加载已有备注不会触发写盘")
+        w.d_note.setPlainText("")  # 删光 = 删掉这条备注
+        w._flush_note()
+        self.assertEqual(savior.load_notes(SAVE), {})
+
+    def test_typed_note_timer_fires(self):
+        w = self.window()
+        w.tree.setCurrentItem(w.tree.topLevelItem(0).child(0)); app().processEvents()
+        w._note_timer.setInterval(10)
+        w.d_note.setPlainText("拿到铭盾后")
+        app().processEvents(); time.sleep(0.05); app().processEvents()
+        self.assertEqual(savior.load_notes(SAVE), {bk.snapshots_for(SAVE)[0].name: "拿到铭盾后"})
+        self.assertFalse(w._note_dirty)
+
     def test_collapsed_group_stays_collapsed_after_refresh(self):
         w = self.window()
         w.tree.setCurrentItem(w.tree.topLevelItem(0).child(0))
@@ -212,7 +241,7 @@ class GuiCase(unittest.TestCase):
             w = savior.MainWindow(); w.show(); app().processEvents()
             w._timer.stop(); self.w = w
             head = w.tree.topLevelItem(0)
-            self.assertIn("荣誉模式已关闭", head.text(savior.COL_STATE))
+            self.assertIn("荣誉模式已关闭", head.text(savior.COL_NOTE))  # 状态列宽度固定, 组头的警告放备注列
             self.assertIn("荣誉已关闭", head.child(0).text(savior.COL_STATE))
             w.tree.setCurrentItem(head.child(0)); app().processEvents()
             self.assertIn("⚠", w.d_vals["状态"].text())
@@ -226,7 +255,7 @@ class GuiCase(unittest.TestCase):
         try:
             w = savior.MainWindow(); w.show(); app().processEvents()
             w._timer.stop(); self.w = w
-            self.assertIn("荣誉模式已关闭", w.tree.topLevelItem(0).text(savior.COL_STATE))
+            self.assertIn("荣誉模式已关闭", w.tree.topLevelItem(0).text(savior.COL_NOTE))
             w.tree.setCurrentItem(w.tree.topLevelItem(0).child(0)); app().processEvents()
             self.assertIn("DisabledSingleSaveSessions", w.d_live.toolTip())  # 解释来自档案侧
             w._busy = False; w.close(); self.w = None

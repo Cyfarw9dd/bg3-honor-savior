@@ -62,7 +62,7 @@ def main():
     tree.setCurrentItem(tree.topLevelItem(0))
     app.processEvents()
     print("detail[group]:", win.d_vals["编号"].text(), "|", win.d_vals["状态"].text(), "|", win.d_live.text()[:60])
-    assert not win.act_restore.isEnabled() and not win.act_note.isEnabled(), "选中组头时恢复/备注应禁用"
+    assert not win.act_restore.isEnabled() and not win.d_note.isEnabled(), "选中组头时恢复/备注框应禁用"
     print("SMOKE_OK")
 
 

@@ -289,10 +289,19 @@ def steam_cloud_syncing(save_name):
 
 def thumb_pixmap(snap, w, h, dpr=1.0):
     """存档自带 HonourMode.WebP 截图 -> 缩放 QPixmap; 没有则返回 None.
-    dpr 为目标屏幕倍率: 位图按 dpr 放大并标记, 高分屏上不糊"""
+    dpr 为目标屏幕倍率: 位图按 dpr 放大并标记, 高分屏上不糊.
+    结果按 (文件, mtime, 大小, 目标尺寸, 倍率) 进 QPixmapCache: 自动刷新每 15 秒重建整棵树,
+    不缓存的话每次都要重新解码全部 1920x1080 的 WebP, 主线程卡一百多毫秒"""
     f = snap / "HonourMode.WebP"
-    if not f.exists():
+    try:
+        st = f.stat()
+    except OSError:
         return None
+    dpr = round(dpr, 3)
+    key = f"{f}|{st.st_mtime_ns}|{st.st_size}|{w}x{h}|{dpr}"
+    hit = QtGui.QPixmapCache.find(key)
+    if hit is not None:
+        return hit
     img = QtGui.QImage(f)
     if img.isNull():
         return None
@@ -301,6 +310,7 @@ def thumb_pixmap(snap, w, h, dpr=1.0):
         QtCore.Qt.AspectRatioMode.KeepAspectRatio,
         QtCore.Qt.TransformationMode.SmoothTransformation)
     pm.setDevicePixelRatio(dpr)
+    QtGui.QPixmapCache.insert(key, pm)
     return pm
 
 
@@ -424,8 +434,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self._recovery_notes = [f"启动时复原上次未竟的恢复出错: {exc!r}。请检查备份区的 _journal/ 目录。"]
         self._has_save = False
         self._notes = {}
+        self._note_target = None  # 备注框里的文字属于哪一份备份 (存档名, 快照路径); 组头/无选中时为 None
+        self._note_dirty = False  # 备注框有用户输入且还没写盘
+        self._note_loading = False  # 正在由程序设值(切行/刷新时加载备注), 不算用户输入
         self._tip_box = None
-        self._cols_sized = False
         self._total_mb = 0.0
         self._build_ui()
         self._setup_tray()
@@ -449,11 +461,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_restore = self._act("document-revert", "恢复…", ("Ctrl+R", "R"), self.do_restore)  # 同上
         self.act_delete = self._act("trash-empty", "移到回收站…",
                                     QtGui.QKeySequence.StandardKey.Delete, self.do_delete)
-        self.act_note = self._act("edit-comment", "保存备注", None, self.save_note)
         self.act_refresh = self._act("view-refresh", "刷新",
                                      QtGui.QKeySequence.StandardKey.Refresh, self.refresh)
         self._restore_tip = self.act_restore.toolTip()
-        for a in (self.act_backup, self.act_restore, self.act_refresh, self.act_note):
+        for a in (self.act_backup, self.act_restore, self.act_refresh):  # 备注自动保存, 不设"保存备注"动作
             tb.addAction(a)
         tb.addSeparator()  # 移到回收站是唯一会移除内容的动作, 单独隔在末尾
         tb.addAction(self.act_delete)
@@ -500,11 +511,33 @@ class MainWindow(QtWidgets.QMainWindow):
         hdr = self.tree.header()
         hdr.setSectionResizeMode(COL_NOTE, QtWidgets.QHeaderView.ResizeMode.Stretch)  # 备注列吃掉剩余宽度
         hdr.setSectionsClickable(False)
-        hdr.setSectionResizeMode(COL_WHEN, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)  # 含缩略图与组名
-        hdr.setSectionResizeMode(COL_SIZE, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
-        # 地点/状态保持 Interactive(可拖), 首次有数据时在 refresh() 里按内容定宽
+        # 其余四列固定宽度: 按最长文案的字体度量算一次, 不随内容变. 自适应列宽会在展开、刷新时重排, 看着像界面在跳
+        fm = self.tree.fontMetrics()
+        opt = QtWidgets.QStyleOptionViewItem()
+        opt.rect = QtCore.QRect(0, 0, 1000, 60)
+        opt.decorationSize = self.tree.iconSize()
+        opt.features = QtWidgets.QStyleOptionViewItem.ViewItemFeature.HasDecoration
+        opt.text = "x"
+        opt.fontMetrics = fm
+        # 备份行文字的起点: 根箭头与子行各占一级缩进, 再加缩略图(96)及其样式留白
+        text_x = 2 * self.tree.indentation() + self.style().subElementRect(
+            QtWidgets.QStyle.SubElement.SE_ItemViewItemText, opt, self.tree).x()
+        pad = 2 * (self.style().pixelMetric(QtWidgets.QStyle.PixelMetric.PM_FocusFrameHMargin, None, self.tree) + 1) + 6
+        widths = {
+            COL_WHEN: text_x + fm.horizontalAdvance("2025年12月30日") + pad,  # fmt_when 最长的格式
+            COL_LEVEL: fm.horizontalAdvance("下城区") + pad,  # 未登记的关卡显示内部名, 放不下时尾部省略, 完整名在提示里
+            COL_SIZE: fm.horizontalAdvance("15.6 MB") + pad,
+            COL_STATE: max(fm.horizontalAdvance("现场存档 今天 23:59:59"),  # 组头状态的两种最长文案
+                           fm.horizontalAdvance("无现场存档, 可恢复重建")) + pad,
+        }
+        for col, wdt in widths.items():
+            hdr.setSectionResizeMode(col, QtWidgets.QHeaderView.ResizeMode.Fixed)
+            hdr.resizeSection(col, wdt)
+        # 备注列(Stretch)在空间不足时保底 100 不再缩; 树的最小宽度按此留足, 否则会出横向滚动条
+        self.tree.setMinimumWidth(sum(widths.values()) + 100 + 16)
         self.tree.setAlternatingRowColors(True)
         self.tree.setWordWrap(False)
+        self.tree.setAnimated(True)  # 展开/收起有高度过渡, 不是瞬间跳变
         self.tree.currentItemChanged.connect(lambda *_: self._on_select())
         self.tree.itemDoubleClicked.connect(self._on_double_click)
         self.tree.itemExpanded.connect(lambda item: self._record_expanded(item, True))
@@ -577,7 +610,12 @@ class MainWindow(QtWidgets.QMainWindow):
         dv.addWidget(self.d_path)
         dv.addWidget(QtWidgets.QLabel("备注:"))
         self.d_note = QtWidgets.QPlainTextEdit()
-        self.d_note.setPlaceholderText("给这个备份留一句话(如: 打最终战前 / 拿到铭盾后)")
+        self.d_note.setPlaceholderText("给这个备份留一句话, 停下就自动保存(如: 打最终战前 / 拿到铭盾后)")
+        self._note_timer = QtCore.QTimer(self)  # 停止输入片刻后自动保存; 切换选中/刷新/关窗时由 _flush_note 立刻保存
+        self._note_timer.setSingleShot(True)
+        self._note_timer.setInterval(800)
+        self._note_timer.timeout.connect(self._flush_note)
+        self.d_note.textChanged.connect(self._on_note_changed)
         # 可视高度 = 3 行 + 边框 + 文档边距(少算 documentMargin 会裁掉第 3 行底边)
         self.d_note.setMaximumHeight(
             3 * QtGui.QFontMetrics(self.d_note.font()).lineSpacing()
@@ -591,7 +629,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.split.addWidget(detail_scroll)
         self.split.setStretchFactor(0, 1)
         self.split.setStretchFactor(1, 1)
-        self.split.setSizes([560, 460])
+        self.split.setSizes([660, 380])  # 列表要放得下固定列 + 备注列; 详情面板 380 够放大截图
         st = _settings().value("window/splitter")
         if isinstance(st, QtCore.QByteArray):
             self.split.restoreState(st)  # 回读失败则保持上面的默认
@@ -670,6 +708,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._busy:
             self._notify("操作正在进行, 完成后再退出")
             return
+        self._flush_note()
         QtWidgets.QApplication.instance().quit()
 
     def _show_window(self):
@@ -722,6 +761,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._notify("操作正在进行, 完成后再关窗口")
             event.ignore()
             return
+        self._flush_note()
         self._save_state()  # 关窗收进托盘时不经过 aboutToQuit, 几何要在这里存
         if self.tray is not None and self.tray.isVisible():
             self.hide()
@@ -733,6 +773,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def refresh(self, select_newest=None):
         """重建树. select_newest: True 选最新一局的最新一份, 存档名 选该局最新一份, None 按身份找回原选中项"""
+        self._flush_note()  # 重建会清树; 正在输入的备注先落盘(仍留在框里, 下面按身份保留)
         self._thumb_dpr = self.devicePixelRatioF()
         old_snap, old_group = self.current_snapshot(), self.current_group()  # 刷新前选中项的身份, 不是行号
         self.groups, self._has_save = load_groups()
@@ -779,7 +820,9 @@ class MainWindow(QtWidgets.QMainWindow):
             head.setText(COL_SIZE, f"{g['total_mb']:.0f} MB")
             state = f"现场存档 {fmt_when(g['live']['mtime'])}" if g["live"] else (
                 "无现场存档, 可恢复重建" if g["snaps"] else "无现场存档, 也无备份")
-            head.setText(COL_STATE, state + ("  ⚠ 荣誉模式已关闭" if g["honour_off"] else ""))
+            head.setText(COL_STATE, state)
+            if g["honour_off"]:  # 状态列宽度固定, 警告放组头空着的备注列才看得全
+                head.setText(COL_NOTE, "⚠ 荣誉模式已关闭")
             head.setData(COL_WHEN, QtCore.Qt.ItemDataRole.UserRole, ("group", g["name"]))
             if g["snaps"]:  # 组头用该局最新一张截图做小图标
                 pm = thumb_pixmap(g["snaps"][0], 40, 22, self._thumb_dpr)
@@ -805,6 +848,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 is_cur = md5 is not None and md5 == live_md5
                 it.setText(COL_WHEN, when)
                 it.setText(COL_LEVEL, level_zh(level) or "—")
+                it.setToolTip(COL_LEVEL, level or "")  # 列宽固定, 未登记关卡的内部名可能被省略, 完整名放提示里
                 it.setText(COL_SIZE, f"{mb:.1f} MB")
                 it.setText(COL_STATE, "当前存档" if is_cur else ("荣誉已关闭" if honour_off else "—"))
                 it.setText(COL_NOTE, notes.get(snap.name, ""))
@@ -812,19 +856,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 pm = thumb_pixmap(snap, 96, 54, self._thumb_dpr)
                 if pm is not None:
                     it.setIcon(COL_WHEN, QtGui.QIcon(pm))
-                if is_cur:
-                    for col in range(5):
-                        font = it.font(col)
-                        font.setBold(True)
-                        it.setFont(col, font)
                 it.setData(COL_WHEN, QtCore.Qt.ItemDataRole.UserRole, ("snap", g["name"], snap))
                 self.rows.append((g["name"], snap))
             # 用户没碰过的局按默认: 最新的一局展开, 其余收起; 碰过的沿用用户的选择
             head.setExpanded(self._expanded.get(g["name"], g is self.groups[0]))
-        if self.rows and not self._cols_sized:
-            for col in (COL_LEVEL, COL_STATE):  # 时间/大小列本就按内容自动定宽; 这两列首次按内容定一次, 之后不覆盖用户拖过的列宽
-                tree.resizeColumnToContents(col)
-            self._cols_sized = True
         target = None
         if self.rows:
             newest = self.groups[0]
@@ -910,10 +945,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _update_actions(self):
         if self._busy:  # 恢复进行中: 全部动作停用, 避免并发碰备份区
-            for a in (self.act_backup, self.act_restore, self.act_delete, self.act_note, self.act_refresh):
+            for a in (self.act_backup, self.act_restore, self.act_delete, self.act_refresh):
                 a.setEnabled(False)
             return
-        """按当前项启用动作: 备份行可恢复/移到回收站/保存备注; 组头只能立即备份该局; 没有选中项时恢复等禁用"""
+        """按当前项启用动作: 备份行可恢复/移到回收站; 组头只能立即备份该局; 没有选中项时恢复等禁用"""
         snap, group = self.current_snapshot(), self.current_group()
         run = game_running_cached()
         if snap is not None:
@@ -924,11 +959,12 @@ class MainWindow(QtWidgets.QMainWindow):
             self.act_backup.setEnabled(self._has_save)
         self.act_restore.setEnabled(snap is not None and not run)
         self.act_delete.setEnabled(snap is not None)
-        self.act_note.setEnabled(snap is not None)
         self.act_restore.setToolTip("游戏运行中, 无法恢复; 请先退出游戏" if (snap is not None and run) else self._restore_tip)
 
 
     def _on_select(self, keep_note=False):
+        if not keep_note:  # 要切到别的项了: 先把正在输入的备注写回它原来那一份, 不能悄悄丢掉
+            self._flush_note()
         self._update_actions()  # 没有选中项时下面会提前 return, 所以放在开头
         snap, group = self.current_snapshot(), self.current_group()
         g = next((x for x in self.groups if x["name"] == group), None)
@@ -939,7 +975,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 v.setText("—")
             self.d_live.setText("—")
             self.d_path.setText("")
-            self.d_note.setPlainText("")
+            self._note_target = None
+            self._load_note_text("")
             self.d_note.setEnabled(False)
             return
         live = g["live"]
@@ -971,7 +1008,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.d_vals["状态"].setText("有现场存档" if live else "无现场存档")
             self.d_vals["编号"].setText(f"{len(g['snaps'])} 份")
             self.d_path.setText(str(bk.BACKUP_ROOT / g["name"]))
-            self.d_note.setPlainText("")
+            self._note_target = None
+            self._load_note_text("")
             return
         name, sp = snap
         f = sp / "HonourMode.lsv"
@@ -998,9 +1036,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.d_vals["状态"].setText(("当前存档内容" if is_cur else "—") + ("  ⚠ 荣誉模式已关闭" if honour_off else ""))
         self.d_vals["编号"].setText(f"{g['snaps'].index(sp) + 1} / {len(g['snaps'])}")
         self.d_path.setText(str(sp))
+        self._note_target = snap
         if not keep_note:
             self._notes = self._notes_by_name.get(name) or load_notes(name)
-            self.d_note.setPlainText(self._notes.get(sp.name, ""))
+            self._load_note_text(self._notes.get(sp.name, ""))
 
 
     def _notify(self, text, msec=5000):
@@ -1186,21 +1225,48 @@ class MainWindow(QtWidgets.QMainWindow):
         box.setModal(False)
         box.show()
 
-    def save_note(self):
-        snap = self.current_snapshot()
-        if snap is None:
+    def _on_note_changed(self):
+        if self._note_loading or self._note_target is None:  # 程序设值、或没有备份可归属, 不算输入
             return
-        name, sp = snap
-        notes = load_notes(name)
+        self._note_dirty = True
+        self._note_timer.start()
+
+    def _load_note_text(self, text):
+        """由程序设备注框内容: 不算用户输入, 否则每次切行都会把刚加载的备注当成改动再写一遍盘"""
+        self._note_loading = True
+        try:
+            self.d_note.setPlainText(text)
+        finally:
+            self._note_loading = False
+
+    def _flush_note(self):
+        """备注自动保存: 把备注框里的文字写回它所属的备份(_note_target, 与当前选中项无关).
+        没改动、没有目标时什么都不做"""
+        self._note_timer.stop()
+        if not self._note_dirty or self._note_target is None:
+            return
+        if self._busy:  # 操作进行中不碰备份区; 过一会儿再试
+            self._note_timer.start()
+            return
+        name, sp = self._note_target
         text = self.d_note.toPlainText().strip()
+        notes = load_notes(name)
         if text:
             notes[sp.name] = text
         else:
             notes.pop(sp.name, None)
-        save_notes(name, notes)
+        try:
+            save_notes(name, notes)
+        except Exception as exc:  # 保持 dirty, 下次输入或切行时再试
+            show_failure(self, "保存备注",
+                         f"备注没能写入 {name}/_notes.json。文字还在框里, 下次会再试。", repr(exc))
+            return
+        self._note_dirty = False
         self._notes = notes
         self._notes_by_name[name] = notes
-        self.tree.currentItem().setText(COL_NOTE, text)  # 备注列立即反映, 不再弹状态栏消息
+        it = self._find_item((name, sp))
+        if it is not None:
+            it.setText(COL_NOTE, text)  # 备注列立即反映, 不再弹状态栏消息
 
 
 def main():

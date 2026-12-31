@@ -5,7 +5,7 @@ BG3 Honour Mode save backup tool. How to run it, what it does and where things l
 ## This is production code
 
 - The systemd daemon `bg3-honour-backup.service` runs `bg3-honour-backup.py watch` from this directory directly, and `~/bin/bg3-*.py` are symlinks back to it. Changes to core files take effect the next time the daemon restarts and apply to the CLI, TUI and GUI at once.
-- Paths are specific to this machine: `SAVES_DIR` is hard-coded to the Steam Proton prefix and `BACKUP_ROOT` is `~/backups/bg3-honour`.
+- `SAVES_DIR` is resolved once at import by `_saves_dir` in the core (`BG3_SAVES_DIR` env > the Steam library whose `libraryfolders.vdf` lists app 1086940 > `~/.local/share/Steam`), `PROFILE8` derives from it and `BACKUP_ROOT` is `~/backups/bg3-honour`; no other file may hard-code a machine path (tests derive from `SAVES_DIR` or pass `home`/`vdf` explicitly).
 - The directory is under git (`__pycache__/`, `.zcode/`, `out/` and `screenshot.png` are not tracked). Confirm the scope before touching a core file and commit a snapshot before large changes.
 
 ## Code ownership

@@ -11,15 +11,16 @@ python3 bg3-honour-backup.py status    # CLI: status | backup [--save NAME] | li
 ```
 
 Requirements: Python 3.14+ (standard-library `compression.zstd`); the GUI additionally needs PySide6; system notifications need `notify-send`. Daemon status: `systemctl --user status bg3-honour-backup` (the GUI status bar shows it too).
+The saves directory is located through Steam's `libraryfolders.vdf` (the library that holds BG3, app 1086940); a Steam that file does not describe, such as a Flatpak install, needs `BG3_SAVES_DIR` set to the `…/Savegames/Story` directory.
 The daemon sends a critical system notification when a save disappears (party wipe); a run whose Honour Mode has been switched off (see below) is announced once; a failed automatic snapshot gets a normal notification. Titles carry the party leader's name (from `_labels.json` in the backup area).
 `bg3-honour-backup.py honour` lists, read-only, the Honour Mode state of every run (the in-save flag plus the profile's disabled-session list).
 The CLI and the TUI are frozen and no longer maintained; the core they share with the daemon and the GUI (`bg3-honour-backup.py`) is still maintained.
 
 ## GUI features
 
-- Backup list grouped by run: the group header shows the party leader (read from the save's `LeaderName` attribute, so any script works; falls back to the first 8 characters of the save name), the snapshot count, the space used and the live-save state; a run whose Honour Mode is off gets “⚠ 荣誉模式已关闭” appended. A single click on the header expands or collapses it. The most recently active run is expanded with its newest snapshot selected, the other runs start collapsed, and your own expand/collapse choices survive the automatic refresh. Newest first, both within a group and between groups.
-- Backup rows: the save's own WebP screenshot as thumbnail plus time / location / size / status / note. Rows whose md5 equals the live save are bold and marked “当前存档” (current save); snapshots that were converted to Custom Mode are marked “荣誉已关闭”.
-- Detail panel: large screenshot, metadata and a per-backup note (stored in `_notes.json` inside the save's backup directory, never inside the snapshot; the list's note column mirrors it). Selecting a group header shows that run's summary; the live-save line always follows the run of the selected row.
+- Backup list grouped by run: the group header shows the party leader (read from the save's `LeaderName` attribute, so any script works; falls back to the first 8 characters of the save name), the snapshot count, the space used and the live-save state; a run whose Honour Mode is off gets “⚠ 荣誉模式已关闭” in the header's note column. A single click on the header expands or collapses it (with a short height animation). The most recently active run is expanded with its newest snapshot selected, the other runs start collapsed, and your own expand/collapse choices survive the automatic refresh. Newest first, both within a group and between groups.
+- Backup rows: the save's own WebP screenshot as thumbnail plus time / location / size / status / note. Rows whose md5 equals the live save are marked “当前存档” (current save) in the status column; snapshots that were converted to Custom Mode are marked “荣誉已关闭”. The four content columns have fixed widths derived from the font (longest time and status formats), so they do not jump when the list expands or refreshes; the note column takes the rest.
+- Detail panel: large screenshot, metadata and a per-backup note (stored in `_notes.json` inside the save's backup directory, never inside the snapshot; the list's note column mirrors it). Notes save themselves: shortly after you stop typing, and immediately when the selection changes, the list refreshes or the window closes — there is no separate save action. Selecting a group header shows that run's summary; the live-save line always follows the run of the selected row.
 - Back up now (only the selected run when a row or a header is selected, all runs otherwise) / Restore (blocks while the game runs, `_replaced` recycle bin, per-file verification) / Move to trash / Refresh. Backup and restore run in worker threads, so the window never freezes.
 - Both manual and automatic snapshots compare the save's content first: when it matches the run's newest backup no new row is created and only the screenshot is refreshed.
 - Tray resident: closing the window hides it to the tray, a single click on the tray icon brings it back, the tray menu quits.
@@ -69,7 +70,7 @@ bg3-honour-tui.py         curses TUI (frozen)
 savior.py                 PySide6 GUI
 smoke_test.py             GUI smoke test
 tests/test_core.py        unit tests for the core's safety invariants (temp dirs, crash injection, concurrency; never touches real saves)
-tests/test_gui.py         GUI tests (offscreen: busy guards, note retention, collapse memory, delete guard, thread-lifetime stress)
+tests/test_gui.py         GUI tests (offscreen: busy guards, note auto-save and retention, collapse memory, delete guard, thread-lifetime stress)
 docs/lsv-format.md        format reference: LSPK header, file table, compression, LSF v7, honour flags
 ~/bin/bg3-*.py            symlinks to the scripts above, for calling them from a terminal
 ~/.config/systemd/user/bg3-honour-backup.service
