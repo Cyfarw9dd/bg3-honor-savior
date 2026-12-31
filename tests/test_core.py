@@ -19,11 +19,18 @@ import io
 import contextlib
 import struct
 import re
+import sys
 from pathlib import Path
 
 CORE = Path(__file__).resolve().parent.parent / "bg3-honour-backup.py"
 INSPECTOR = CORE.with_name("bg3-save-inspect.py")
 SAVE = "t__HonourMode"
+
+os.environ.setdefault("BG3_LANG", "zh")  # this suite asserts the Chinese source strings; never follow the host locale
+sys.path.insert(0, str(CORE.parent))
+import bg3_i18n  # noqa: E402  (the same instance the core's _load_tr registers in sys.modules)
+
+bg3_i18n.set_language("zh")
 
 
 def _load(name, path):

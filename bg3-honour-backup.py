@@ -35,6 +35,35 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 
+def _load_tr():
+    """Load bg3_i18n.tr by file path (running via the ~/bin symlinks puts another directory first on sys.path, so a plain import is unreliable).
+    Registered under sys.modules so the GUI, the tests and this core share one instance (set_language then reaches every caller);
+    returns None when the module is missing or lacks tr, and the caller degrades to the passthrough"""
+    try:
+        mod = sys.modules.get("bg3_i18n")
+        if mod is None:
+            import importlib.util as importutil
+            spec = importutil.spec_from_file_location("bg3_i18n", Path(__file__).resolve().with_name("bg3_i18n.py"))
+            mod = importutil.module_from_spec(spec)
+            sys.modules["bg3_i18n"] = mod
+            spec.loader.exec_module(mod)
+        fn = getattr(mod, "tr", None)
+        return fn if callable(fn) else None
+    except Exception:
+        return None
+
+
+def _tr_passthrough(text, *args, **kwargs):
+    """Same contract as tr when the i18n module is unavailable: everything stays Chinese, args are still formatted"""
+    try:
+        return text.format(*args, **kwargs) if (args or kwargs) else text
+    except (IndexError, KeyError):
+        return text
+
+
+tr = _load_tr() or _tr_passthrough  # Notification titles/bodies go through tr; logs and CLI output stay Chinese by design
+
+
 def _saves_dir(env: str | None = None, vdf: Path | None = None, home: Path | None = None) -> Path:
     """The saves directory Story/: BG3_SAVES_DIR env var > the Steam library with 1086940 installed > the default library.
 
@@ -125,7 +154,7 @@ def notify(title: str, body: str, urgency: str = "critical") -> bool:
     if not exe:
         return False
     try:
-        r = subprocess.run([exe, "-u", urgency, "-a", "BG3 荣誉救星", "-i", "dialog-warning",
+        r = subprocess.run([exe, "-u", urgency, "-a", tr("BG3 荣誉救星"), "-i", "dialog-warning",
                             title, body], capture_output=True, timeout=5)
         return r.returncode == 0
     except Exception:
@@ -269,9 +298,9 @@ def save_honour_off(lsv: Path) -> dict:
 
 def _warn_honour_off(save_name: str, why: str) -> None:
     log(f"⚠ 荣誉模式已关闭: {save_name} — {why}")
-    notify(f"{save_label(save_name)} 的荣誉模式已被关闭",
-           f"{why}。多半是团灭后选了「以自定义模式继续」。退出游戏后打开「荣誉救星」恢复团灭前的快照; "
-           f"存档侧标记会随之还原, 档案侧的标记需另行处理(复活功能未实现)。")
+    notify(tr("{0} 的荣誉模式已被关闭", save_label(save_name)),
+           tr("{0}。多半是团灭后选了「以自定义模式继续」。退出游戏后打开「荣誉救星」恢复团灭前的快照; "
+              "存档侧标记会随之还原, 档案侧的标记需另行处理(复活功能未实现)。", tr(why)))
 
 
 def exchange_dirs(a: Path, b: Path) -> bool:
@@ -560,9 +589,9 @@ def cmd_watch(args):
                 latest = snaps[-1].name if snaps else "无"
                 log(f"⚠⚠⚠ 存档 {name} 已消失(团灭删档或手动删除)! "
                     f"最近备份: {latest} — 打开「荣誉救星」恢复")
-                if not notify(f"{save_label(name)} 的荣誉存档已消失",
-                              f"最近备份: {latest}。团灭或手动删除都会这样; "
-                              f"退出游戏后打开「荣誉救星」即可恢复。"):
+                if not notify(tr("{0} 的荣誉存档已消失", save_label(name)),
+                              tr("最近备份: {0}。团灭或手动删除都会这样; 退出游戏后打开「荣誉救星」即可恢复。",
+                                 latest if snaps else tr("无"))):
                     log("提示: 未安装 notify-send, 无法发系统通知")
             # If the locked run disappears while locked, keep it in existed for now: alarm once the lock is released and it still has not come back
             existed = (names | {locked}) if locked in existed else names
@@ -586,8 +615,8 @@ def cmd_watch(args):
                         errors.pop(s.name, None)
                         dest = snapshot(s, "启动补拍" if first else "自动")
                         if dest is None:
-                            notify(f"{save_label(s.name)} 的自动备份未成功",
-                                   f"存档 {s.name} 本次快照被放弃(持续写入超时或校验不过); 下次检测到变化时再试。",
+                            notify(tr("{0} 的自动备份未成功", save_label(s.name)),
+                                   tr("存档 {0} 本次快照被放弃(持续写入超时或校验不过); 下次检测到变化时再试。", s.name),
                                    urgency="normal")
                         elif s.name not in warned and save_honour_off(dest / "HonourMode.lsv").get("off"):
                             warned.add(s.name)
@@ -595,7 +624,7 @@ def cmd_watch(args):
                     last_sig[s.name] = sig
                 except Exception as e:  # An accident in one run must not drag down the others; notify only on the first occurrence, no popup every round
                     if _log_once(errors, s.name, f"错误: 自动快照异常: {e}") == 1:
-                        notify(f"{save_label(s.name)} 的自动备份出错", f"{e}", urgency="normal")
+                        notify(tr("{0} 的自动备份出错", save_label(s.name)), f"{e}", urgency="normal")
         except Exception as e:
             log(f"错误: 守护循环异常: {e}")
         time.sleep(args.interval)
@@ -882,7 +911,8 @@ def recover_journal() -> list[str]:
             "aborted": f"{label}: 上次恢复在动现场存档之前中断, 已清理暂存",
         }.get(outcome, f"{label}: 上次恢复中断且无法自动复原, 请检查 {dest}"))
         if outcome == "incomplete":
-            notify(f"{label} 的恢复需要人工处理", f"自动复原失败, 现场存档目录: {dest}; 旧存档可能在 {replaced}")
+            notify(tr("{0} 的恢复需要人工处理", label),
+                   tr("自动复原失败, 现场存档目录: {0}; 旧存档可能在 {1}", dest, replaced))
     remove_lock()  # Only removes one taken by ourselves or whose holder is already gone
     return notes
 
@@ -1009,8 +1039,9 @@ def cmd_restore(args):
         write_journal(stamp, journal)
         _drop_staging(staging)
         remove_lock()
-        tail = {"rolled_back": "已回滚到恢复前的存档。", "aborted": "现场存档未改动。"}.get(outcome, "自动复原未成功, 请打开「荣誉救星」检查。")
-        notify(f"{save_label(target_name)} 的恢复失败", f"{e}。{tail}")
+        tail = {"rolled_back": tr("已回滚到恢复前的存档。"), "aborted": tr("现场存档未改动。")}.get(
+            outcome, tr("自动复原未成功, 请打开「荣誉救星」检查。"))
+        notify(tr("{0} 的恢复失败", save_label(target_name)), f"{e}。{tail}")
         return 1
     finally:
         remove_lock()

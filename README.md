@@ -18,6 +18,8 @@ The CLI and the TUI are frozen and no longer maintained; the core they share wit
 
 ## GUI features
 
+The interface and the system notifications are Chinese by default and switch to English under a non-Chinese locale; `BG3_LANG=zh|en` forces a language either way. The strings quoted below are the Chinese originals (what a Chinese locale shows); logs, CLI output and diagnostic text stay Chinese in every language.
+
 - Backup list grouped by run: the group header shows the party leader (read from the save's `LeaderName` attribute, so any script works; falls back to the first 8 characters of the save name), the snapshot count, the space used and the live-save state; a run whose Honour Mode is off gets “⚠ 荣誉模式已关闭” in the header's note column. A single click on the header expands or collapses it (with a short height animation). The most recently active run is expanded with its newest snapshot selected, the other runs start collapsed, and your own expand/collapse choices survive the automatic refresh. Newest first, both within a group and between groups.
 - Backup rows: the save's own WebP screenshot as thumbnail plus time / location / size / status / note. Rows whose md5 equals the live save are marked “当前存档” (current save) in the status column; snapshots that were converted to Custom Mode are marked “荣誉已关闭”. The four content columns have fixed widths derived from the font (longest time and status formats), so they do not jump when the list expands or refreshes; the note column takes the rest.
 - Detail panel: large screenshot, metadata and a per-backup note (stored in `_notes.json` inside the save's backup directory, never inside the snapshot; the list's note column mirrors it). Notes save themselves: shortly after you stop typing, and immediately when the selection changes, the list refreshes or the window closes — there is no separate save action. Selecting a group header shows that run's summary; the live-save line always follows the run of the selected row.
@@ -65,12 +67,14 @@ F5 refresh · Ctrl+B back up now · Ctrl+R restore selected · Del move to trash
 
 ```
 bg3-honour-backup.py      core: snapshot / restore / rotation / watch daemon + CLI (single source of truth for CLI, daemon, TUI and GUI)
+bg3_i18n.py               locale-aware UI text: Chinese source strings, EN dict; BG3_LANG (zh|en) forces a language
 bg3-save-inspect.py       .lsv unpacker (LSPK v18 + LZ4/zstd) and read-only LSF decoder; format facts in docs/lsv-format.md
-bg3-honour-tui.py         curses TUI (frozen)
+bg3-honour-tui.py         curses TUI (frozen, Chinese only)
 savior.py                 PySide6 GUI
 smoke_test.py             GUI smoke test
 tests/test_core.py        unit tests for the core's safety invariants (temp dirs, crash injection, concurrency; never touches real saves)
 tests/test_gui.py         GUI tests (offscreen: busy guards, note auto-save and retention, collapse memory, delete guard, thread-lifetime stress)
+tests/test_i18n.py        i18n tests: detection, tr() behaviour, EN-dict coverage of every tr() key, an English render of the window
 docs/lsv-format.md        format reference: LSPK header, file table, compression, LSF v7, honour flags
 ~/bin/bg3-*.py            symlinks to the scripts above, for calling them from a terminal
 ~/.config/systemd/user/bg3-honour-backup.service

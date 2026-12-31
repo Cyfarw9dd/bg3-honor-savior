@@ -18,10 +18,14 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ["QT_QPA_PLATFORMTHEME"] = ""  # offscreen + the kde platform theme combo segfaults
 os.environ["XDG_CONFIG_HOME"] = tempfile.mkdtemp(prefix="bk-xdg-")
+os.environ.setdefault("BG3_LANG", "zh")  # this suite asserts the Chinese source strings; never follow the host locale
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from PySide6 import QtCore, QtWidgets  # noqa: E402
 import savior  # noqa: E402
+import bg3_i18n  # noqa: E402
+
+bg3_i18n.set_language("zh")  # the instance bk registered in sys.modules; shared with the core, so this reaches every tr()
 
 bk = savior.bk
 SAVE = "g__HonourMode"
