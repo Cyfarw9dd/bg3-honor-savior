@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""BG3 存档(.lsv)查看器 — 解包 LSPK v18 并显示存档摘要
-用法: bg3-save-inspect.py <存档.lsv> [--extract 目录]
-零依赖: 纯 Python (LZ4 手写解码, zstd 用 3.14+ 标准库)
+"""BG3 save (.lsv) inspector — unpacks LSPK v18 and shows a save summary
+Usage: bg3-save-inspect.py <save.lsv> [--extract dir]
+Zero dependencies: pure Python (hand-written LZ4 decoder, zstd via the 3.14+ standard library)
 """
 import io
 import json
@@ -77,8 +77,8 @@ def read_package(lsv: Path) -> dict[str, bytes]:
 
 
 def peek_entries(data, wanted):
-    """只解出 LSPK 包里指定的几个条目(如 {'meta.lsf', 'SaveInfo.json'}), 其余不解; 返回 {名字: 字节}.
-    守护与 GUI 用它避免解压 38 MB 的 StorySave.bin"""
+    """Unpack only the specified entries of the LSPK package (e.g. {'meta.lsf', 'SaveInfo.json'}), skipping the rest; returns {name: bytes}.
+    The daemon and the GUI use it to avoid decompressing the 38 MB StorySave.bin"""
     if data[:4] != b'LSPK':
         raise ValueError('不是 LSPK 包')
     flist_off, = struct.unpack_from('<Q', data, 8)
@@ -114,15 +114,15 @@ def cjk_strings(data: bytes) -> list[str]:
 
 
 
-# ---------- LSF(Larian 序列化格式) v7 只读解码 ----------
-# 布局依据 LSLib 官方实现(LSFReader.cs / LSFCommon.cs), 并在本机 BG3 4.1.1.7854485 的
-# meta.lsf(V2 表) 与 profile8.lsf(V3 表) 上逐字节核对. 只读, 不写.
-# 头 0x40 字节: "LSOF" | 版本 u32=7 | 引擎版本 i64 | 10 个 u32(字符串/键/节点/属性/值 各自的
-# 未压缩与磁盘大小) | 压缩标志 u8(低 4 位: 1 zlib 2 LZ4 3 zstd) | 3 字节 | 表格式 u32(1=V3 邻接表, 0=V2)
-# 字符串表: u32 桶数, 每桶 u16 串数, 每串 u16 长度 + UTF-8. 名字按 (桶号, 桶内序号) 引用.
-# V3: 节点 16 B[名字, 父, 兄, 首属性], 属性 16 B[名字, 类型+长度, 下一属性, 值偏移]
-# V2: 节点 12 B[名字, 首属性, 父], 属性 12 B[名字, 类型+长度, 节点号], 值偏移按出现顺序累加
-# LZ4 段: 字符串表/键表是裸块, 其余是 LZ4 帧且块间依赖(整帧当一条流解).
+# ---------- LSF (Larian serialization format) v7 read-only decoder ----------
+# Layout follows the official LSLib implementation (LSFReader.cs / LSFCommon.cs) and was verified
+# byte by byte on meta.lsf (V2 tables) and profile8.lsf (V3 tables) of local BG3 4.1.1.7854485. Read-only, never writes.
+# Header, 0x40 bytes: "LSOF" | version u32=7 | engine version i64 | 10 u32s (strings/keys/nodes/attrs/values,
+# each with its uncompressed and on-disk sizes) | compression flag u8 (low 4 bits: 1 zlib 2 LZ4 3 zstd) | 3 bytes | table format u32 (1=V3 adjacency list, 0=V2)
+# String table: u32 bucket count, u16 string count per bucket, u16 length + UTF-8 per string. Names are referenced by (bucket number, index within bucket).
+# V3: node 16 B [name, parent, sibling, first attr], attr 16 B [name, type+length, next attr, value offset]
+# V2: node 12 B [name, first attr, parent], attr 12 B [name, type+length, node number], value offsets accumulate in order of appearance
+# LZ4 sections: the string/key tables are raw blocks, the rest are LZ4 frames with inter-block dependencies (decode the whole frame as one stream).
 
 import uuid
 
@@ -130,7 +130,7 @@ _LSF_FRAME_MAGIC = 0x184D2204
 
 
 def lz4_decode_into(src, dst):
-    """裸 LZ4 块追加解码到 dst(ByteArray); 匹配可回溯到 dst 里更早的数据(依赖块要用)"""
+    """Append-decode a raw LZ4 block into dst (bytearray); matches may reach back into earlier data in dst (needed by dependent blocks)"""
     i, n = 0, len(src)
     while i < n:
         tok = src[i]; i += 1
@@ -161,7 +161,7 @@ def lz4_decode_into(src, dst):
 
 
 def _lz4_frame(data, expected):
-    """LZ4 帧: 帧头(FLG/BD/[内容长度 u64]/校验字节) → [块长 u32][块]* → 0 结束; 块间依赖, 支持未压缩块"""
+    """LZ4 frame: header (FLG/BD/[content size u64]/checksum byte) → [block size u32][block]* → 0 ends it; inter-block dependencies, uncompressed blocks supported"""
     flg, o = data[4], 6
     if flg & 0x08: o += 8
     o += 1
@@ -200,9 +200,9 @@ def _lsf_section(data, pos, unc, disk, method):
 
 
 def _lsf_value(type_id, raw):
-    """按属性类型解码. 类型号是 BG3 LSF v7 的实际编号(本机样本核对), 不是 LSLib 教科书顺序"""
+    """Decode by attribute type. The type numbers are BG3 LSF v7's actual numbering (verified against local samples), not LSLib's textbook order"""
     n = len(raw)
-    if type_id in (22, 23):                 # NUL 结尾定长字符串
+    if type_id in (22, 23):                 # NUL-terminated fixed-length string
         return raw.split(b'\x00', 1)[0].decode('utf-8', 'replace')
     if n == 1:
         return (raw[0] != 0) if type_id == 19 else raw[0]   # 19 = Bool
@@ -214,7 +214,7 @@ def _lsf_value(type_id, raw):
         return struct.unpack('<q', raw)[0]
     if n == 16 and type_id == 31:           # UUID
         return str(uuid.UUID(bytes_le=raw))
-    if type_id == 28:                       # [u32 长度][UTF-8]
+    if type_id == 28:                       # [u32 length][UTF-8]
         ln = struct.unpack_from('<I', raw, 0)[0]
         if 4 + ln <= n:
             return raw[4:4 + ln].decode('utf-8', 'replace')
@@ -222,7 +222,7 @@ def _lsf_value(type_id, raw):
 
 
 def read_lsf(data):
-    """LSF v7 → 节点列表 [{name, parent, attrs, index}](按文件顺序). 其它版本抛 ValueError"""
+    """LSF v7 → node list [{name, parent, attrs, index}] (in file order). Other versions raise ValueError"""
     if data[:4] != b'LSOF':
         raise ValueError('不是 LSF(签名不是 LSOF)')
     version, = struct.unpack_from('<I', data, 4)
@@ -282,7 +282,7 @@ def read_lsf(data):
 
 
 def lsf_find(nodes, name):
-    """第一个叫 name 且带属性的节点 → 属性字典; 没有返回 {}"""
+    """First node named name that has attrs → its attr dict; returns {} if none"""
     for n in nodes:
         if n['name'] == name and n['attrs']:
             return n['attrs']
@@ -290,7 +290,7 @@ def lsf_find(nodes, name):
 
 
 def lsf_children(nodes, name):
-    """叫 name 的节点(取第一个)的子节点列表"""
+    """Child nodes of the (first) node named name"""
     parent = next((n for n in nodes if n['name'] == name), None)
     if parent is None:
         return []
@@ -298,9 +298,9 @@ def lsf_children(nodes, name):
 
 
 def save_honour_state(meta_lsf):
-    """从 meta.lsf 读荣誉模式相关状态. 返回 dict:
-    leader(主控名, LeaderName 属性), session(GameSessionID), single_save_disabled(DisabledSingleSave),
-    dishonor(DishonorDifficultySelection, 零 GUID 表示未降级), difficulty"""
+    """Read Honour-Mode-related state from meta.lsf. Returns a dict:
+    leader (party leader's name, LeaderName attr), session (GameSessionID), single_save_disabled (DisabledSingleSave),
+    dishonor (DishonorDifficultySelection, a zero GUID means not downgraded), difficulty"""
     md = lsf_find(read_lsf(meta_lsf), 'MetaData')
     if not md:
         raise ValueError('meta.lsf 里没有带属性的 MetaData 节点')
@@ -310,13 +310,13 @@ def save_honour_state(meta_lsf):
 
 
 def profile_disabled_sessions(profile_lsf):
-    """profile8.lsf 的 DisabledSingleSaveSessions 列表(已关闭荣誉模式的 session GUID, 小写)"""
+    """The DisabledSingleSaveSessions list from profile8.lsf (session GUIDs whose Honour Mode is off, lowercase)"""
     nodes = read_lsf(profile_lsf)
     return [str(c['attrs'].get('Object', '')).lower() for c in lsf_children(nodes, 'DisabledSingleSaveSessions')]
 
 
 def lsf_dump(nodes, out):
-    """把节点树按缩进打印到 out(调试用)"""
+    """Print the node tree to out with indentation (for debugging)"""
     depth = {}
     for n in nodes:
         p = n['parent']
@@ -326,9 +326,9 @@ def lsf_dump(nodes, out):
 
 
 def verify_lsv(path) -> str | None:
-    """结构校验: 头部与文件表的偏移/长度自洽, 文件表能解出 num×272 字节, 每个条目的数据块落在文件内且
-    在文件表之前, 不带分卷/高偏移, 压缩方法已知. 只读文件表不解压大数据块, 适合每次快照都调用.
-    返回 None 表示通过, 否则返回原因; 任何内部异常都转成原因, 不往外抛"""
+    """Structural check: header and file-table offsets/lengths are self-consistent, the file table decompresses to num×272 bytes, every entry's data block lies inside the file and
+    before the file table, with no split parts/high offsets, and a known compression method. Reads only the file table and decompresses no large data blocks, so it is cheap enough to call on every snapshot.
+    Returns None when it passes, otherwise the reason; any internal exception is turned into a reason and never re-raised"""
     try:
         return _verify_lsv(path)
     except Exception as e:

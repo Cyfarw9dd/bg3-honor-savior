@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""GUI 层的安全/交互测试(offscreen, 临时目录, 不碰真实备份区; XDG_CONFIG_HOME 重定向, 不写真实 rc).
+"""Safety/interaction tests for the GUI layer (offscreen, temp directories, never touching the real backup area; XDG_CONFIG_HOME redirected, no real rc written).
 
-运行: python3 -m unittest tests/test_gui.py -v
-覆盖: 忙碌守卫矩阵、正在输入的备注在刷新后保留、用户收起的组刷新后仍收起、删除守卫实时复核(不信缓存、杂项目录不算备份)、
-非 dict JSON 启动不崩且留证、refresh 中途异常后状态复位、启动复原出错不挡 GUI、工作线程生命周期压力(子进程, 30 次恢复)。
+Run: python3 -m unittest tests/test_gui.py -v
+Coverage: the busy-guard matrix, a note being typed surviving refresh, user-collapsed groups staying collapsed after refresh, the delete guard re-checking live (not trusting the cache; junk directories do not count as backups),
+non-dict JSON not crashing startup and preserving evidence, state reset after an exception mid-refresh, a startup recovery error not blocking the GUI, worker-thread lifetime stress (subprocess, 30 restores).
 """
 import json
 import os
@@ -16,7 +16,7 @@ import unittest
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-os.environ["QT_QPA_PLATFORMTHEME"] = ""  # offscreen + kde 平台主题的组合会段错误
+os.environ["QT_QPA_PLATFORMTHEME"] = ""  # offscreen + the kde platform theme combo segfaults
 os.environ["XDG_CONFIG_HOME"] = tempfile.mkdtemp(prefix="bk-xdg-")
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -48,8 +48,8 @@ class _Ev:
 
 class GuiCase(unittest.TestCase):
     def setUp(self):
-        app()  # QWidget 之前必须先有 QApplication
-        savior._info_cache.clear(); savior._analyze_cache.clear()  # md5 缓存跨用例共享, 假存档内容相同会串味
+        app()  # QApplication must exist before any QWidget
+        savior._info_cache.clear(); savior._analyze_cache.clear()  # md5 caches are shared across cases; identical fake-save contents would cross-contaminate
         self.root = Path(tempfile.mkdtemp(prefix="bk-gui-"))
         (self.root / "saves").mkdir()
         bk.SAVES_DIR, bk.BACKUP_ROOT, bk.STABLE_SECONDS = self.root / "saves", self.root / "backups", 0.02
@@ -107,11 +107,11 @@ class GuiCase(unittest.TestCase):
         savior.load_groups = counting
         try:
             w._busy = True
-            w._update_actions()  # 真实流程里 do_* 置忙后都会调它
+            w._update_actions()  # in the real flow every do_* calls it after setting busy
             ev = _Ev()
             w.closeEvent(ev)
             self.assertTrue(ev.ignored, "忙碌时关窗必须被拒")
-            w._quit()  # 不能退出: 退出会让进程消失, 后面的断言本身就证明还活着
+            w._quit()  # must not quit: quitting would make the process vanish; the assertions below themselves prove it is still alive
             w.do_restore()
             w.do_backup()
             w.do_verify()
@@ -142,19 +142,19 @@ class GuiCase(unittest.TestCase):
         w = self.window()
         row = w.tree.topLevelItem(0).child(0)
         w.tree.setCurrentItem(row); app().processEvents()
-        w.d_note.setPlainText("打最终战前")  # 停止输入后由定时器自动保存
+        w.d_note.setPlainText("打最终战前")  # the timer auto-saves once typing stops
         self.assertTrue(w._note_timer.isActive(), "输入后应启动自动保存定时器")
-        w.tree.setCurrentItem(w.tree.topLevelItem(0))  # 定时器还没到就切到组头: 立刻保存, 不能丢
+        w.tree.setCurrentItem(w.tree.topLevelItem(0))  # switch to the group header before the timer fires: it must save immediately, not lose the note
         app().processEvents()
         snap = bk.snapshots_for(SAVE)[0]
         self.assertEqual(savior.load_notes(SAVE), {snap.name: "打最终战前"})
         self.assertEqual(row.text(savior.COL_NOTE), "打最终战前", "列表备注列同步")
         self.assertEqual(w.d_note.toPlainText(), "", "切到组头后备注框清空")
         self.assertFalse(w._note_dirty)
-        w.tree.setCurrentItem(row); app().processEvents()  # 切回: 加载已有备注不算输入
+        w.tree.setCurrentItem(row); app().processEvents()  # switch back: loading an existing note does not count as typing
         self.assertEqual(w.d_note.toPlainText(), "打最终战前")
         self.assertFalse(w._note_timer.isActive(), "加载已有备注不会触发写盘")
-        w.d_note.setPlainText("")  # 删光 = 删掉这条备注
+        w.d_note.setPlainText("")  # clearing the text = deleting the note
         w._flush_note()
         self.assertEqual(savior.load_notes(SAVE), {})
 
@@ -181,11 +181,11 @@ class GuiCase(unittest.TestCase):
         w = self.window()
         w.tree.setCurrentItem(w.tree.topLevelItem(0).child(0))
         app().processEvents()
-        shutil.rmtree(self.root / "saves" / SAVE)  # 团灭: 不刷新, 模拟 15 秒缓存窗口
+        shutil.rmtree(self.root / "saves" / SAVE)  # party wipe: no refresh, simulating the 15-second cache window
         w.do_delete()
         self.assertTrue(self.fails and "仅存的一份备份" in self.fails[-1], self.fails)
         self.assertEqual(self.trash, [])
-        (bk.BACKUP_ROOT / SAVE / "junkdir").mkdir()  # 杂项目录不能被当成"另一份备份"
+        (bk.BACKUP_ROOT / SAVE / "junkdir").mkdir()  # a junk directory must not count as "another backup"
         w.do_delete()
         self.assertEqual(len(self.fails), 2)
         self.assertEqual(self.trash, [])
@@ -194,7 +194,7 @@ class GuiCase(unittest.TestCase):
         self.window()
         (bk.BACKUP_ROOT / "_labels.json").write_text('["x"]')
         (bk.BACKUP_ROOT / SAVE / "_notes.json").write_text("[1]")
-        w2 = savior.MainWindow()  # 不抛异常即通过
+        w2 = savior.MainWindow()  # not raising an exception is the pass condition
         w2._timer.stop()
         w2.deleteLater()
         names = [p.name for p in (bk.BACKUP_ROOT).glob("_labels.json.corrupt-*")] + \
@@ -223,7 +223,7 @@ class GuiCase(unittest.TestCase):
             raise OSError(28, "No space left on device")
         bk.recover_journal = boom
         try:
-            w = savior.MainWindow()  # 复原出错不能挡住 GUI 启动
+            w = savior.MainWindow()  # a recovery error must not block GUI startup
         finally:
             bk.recover_journal = real
         w._timer.stop()
@@ -234,14 +234,14 @@ class GuiCase(unittest.TestCase):
     def test_honour_state_markers(self):
         d = self.live(b"A" * 10)
         bk.snapshot(d, "t")
-        self.live(b"B" * 10)  # 让这份快照不再是"当前存档", 行状态才会显示荣誉标记
+        self.live(b"B" * 10)  # make this snapshot no longer "当前存档" (the current save) so the row state shows the Honour marker
         real_peek = savior._peek
         savior._peek = lambda data: ("翠丝卡娅", "WLD_Main_A", True)
         try:
             w = savior.MainWindow(); w.show(); app().processEvents()
             w._timer.stop(); self.w = w
             head = w.tree.topLevelItem(0)
-            self.assertIn("荣誉模式已关闭", head.text(savior.COL_NOTE))  # 状态列宽度固定, 组头的警告放备注列
+            self.assertIn("荣誉模式已关闭", head.text(savior.COL_NOTE))  # the state column has a fixed width, the group-header warning goes in the note column
             self.assertIn("荣誉已关闭", head.child(0).text(savior.COL_STATE))
             w.tree.setCurrentItem(head.child(0)); app().processEvents()
             self.assertIn("⚠", w.d_vals["状态"].text())
@@ -249,7 +249,7 @@ class GuiCase(unittest.TestCase):
             w._busy = False; w.close(); self.w = None
         finally:
             savior._peek = real_peek
-        # 档案侧: 存档内标记为假, 但档案列了这一局
+        # profile side: the in-save marker is false, but the profile lists this run
         real_prof = bk.profile_disabled_sessions
         bk.profile_disabled_sessions = lambda: ["g"]
         try:
@@ -257,13 +257,13 @@ class GuiCase(unittest.TestCase):
             w._timer.stop(); self.w = w
             self.assertIn("荣誉模式已关闭", w.tree.topLevelItem(0).text(savior.COL_NOTE))
             w.tree.setCurrentItem(w.tree.topLevelItem(0).child(0)); app().processEvents()
-            self.assertIn("DisabledSingleSaveSessions", w.d_live.toolTip())  # 解释来自档案侧
+            self.assertIn("DisabledSingleSaveSessions", w.d_live.toolTip())  # the explanation comes from the profile side
             w._busy = False; w.close(); self.w = None
         finally:
             bk.profile_disabled_sessions = real_prof
 
     def test_worker_thread_lifetime_stress(self):
-        """子进程里连做 30 次 5ms 的假恢复: QThread 若在 run() 结束前被回收会 qFatal(SIGABRT), 退出码非 0"""
+        """30 fake 5ms restores in a row in a subprocess: if the QThread is collected before run() ends it qFatal's (SIGABRT) and the exit code is non-zero"""
         script = r'''
 import os, sys, time, tempfile, shutil
 os.environ["QT_QPA_PLATFORM"] = "offscreen"; os.environ["QT_QPA_PLATFORMTHEME"] = ""

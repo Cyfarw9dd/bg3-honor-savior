@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""冒烟测试: 构建主窗口、加载数据、抓图保存。
+"""Smoke test: build the main window, load the data, save a screenshot.
 
-默认真实渲染(窗口会短暂闪现), 这样 KDE 平台主题/Breeze 样式一并得到验证。
-用法: python3 smoke_test.py [输出.png]
-注意: offscreen 平台与 QT_QPA_PLATFORMTHEME=kde 的组合已知会段错误,
-仅无显示环境时才考虑 headless 跑法, 且需自行 unset 平台主题。
+Renders for real by default (the window flashes briefly), so the KDE platform theme / Breeze style get verified as well.
+Usage: python3 smoke_test.py [output.png]
+Note: the offscreen platform combined with QT_QPA_PLATFORMTHEME=kde is known to segfault,
+consider the headless approach only when there is no display, and unset the platform theme yourself.
 """
 import os
 import sys

@@ -1,27 +1,27 @@
 #!/usr/bin/env python3
-"""BG3 荣誉模式存档备份工具
+"""BG3 Honour Mode save backup tool
 
-用法:
-  bg3-honour-backup.py status                # 查看存档与备份状态
-  bg3-honour-backup.py honour                # 每一局的荣誉模式状态(存档内标记 + 档案禁用列表, 只读)
-  bg3-honour-backup.py backup                # 手动立即备份一次
-  bg3-honour-backup.py watch [-i 秒]         # 守护模式: 监控存档变化, 稳定后自动快照
-  bg3-honour-backup.py list                  # 列出所有备份
-  bg3-honour-backup.py restore [N] [--id N] [--save 存档名] [--dry-run]   # 恢复备份(需游戏已退出)
-  bg3-honour-backup.py prune                 # 立即执行轮转清理
-  bg3-honour-backup.py delete --id N         # 删除指定备份
+Usage:
+  bg3-honour-backup.py status                # show save and backup status
+  bg3-honour-backup.py honour                # Honour Mode state of every run (in-save flags + profile disable list, read-only)
+  bg3-honour-backup.py backup                # run one manual backup immediately
+  bg3-honour-backup.py watch [-i seconds]    # daemon mode: watch the save, snapshot automatically once stable
+  bg3-honour-backup.py list                  # list all backups
+  bg3-honour-backup.py restore [N] [--id N] [--save 存档名] [--dry-run]   # restore a backup (the game must have exited)
+  bg3-honour-backup.py prune                 # run the rotation cleanup immediately
+  bg3-honour-backup.py delete --id N         # delete a specific backup
 
-设计要点:
-  - 只处理 Story/*__HonourMode 文件夹(荣誉模式存档)
-  - 现场存档永远不被原地写入; 唯一的移除是同文件系统内的 rename 进 _replaced/ 回收站
-  - 快照前等待文件"稳定"(1.5s 内大小+mtime 不变), 复制后再核对签名并做 LSPK 结构校验, 不过就丢弃
-  - 每份快照带 _manifest.json(逐文件 md5); 落地前 fsync, 再原子改名
-  - 恢复: 先校验备份 → 复制到 _staging 并逐文件核对 → 原子交换(renameat2) → 复核; 失败自动回滚;
-    全程写 _journal/, 断电/被杀后由守护或 GUI 启动时自动完成或回滚
-  - 快照前比对 HonourMode.lsv 的 md5, 与该存档最近一份备份相同则不新建(只刷新截图)
-  - watch 模式下发现存档消失(团灭删档)或自动快照失败时发系统通知(notify-send)
-  - 荣誉模式被关闭(存档内 DisabledSingleSave 为真, 或档案 profile8.lsf 列进 DisabledSingleSaveSessions)只通知一次
-  - 存档目录: 环境变量 BG3_SAVES_DIR > Steam 库清单 libraryfolders.vdf 里装着 1086940 的库 > 默认库 ~/.local/share/Steam
+Design notes:
+  - Only Story/*__HonourMode folders (Honour Mode saves) are processed
+  - The live save is never written in place; the only removal is a rename within the same filesystem into the _replaced/ recycle bin
+  - Before a snapshot, wait for the files to become "stable" (size + mtime unchanged for 1.5 s); after copying, re-check the signature and run the LSPK structural check, discarding the copy on failure
+  - Every snapshot carries _manifest.json (per-file md5); fsync before landing, then an atomic rename
+  - Restore: verify the backup first → copy to _staging and verify file by file → atomic exchange (renameat2) → re-verify; roll back automatically on failure;
+    _journal/ is written throughout, and after power loss or a kill the daemon or GUI completes or rolls it back at startup
+  - Before a snapshot, compare the md5 of HonourMode.lsv; if it matches the latest backup of that save, no new snapshot is created (only the screenshot is refreshed)
+  - In watch mode a system notification (notify-send) is sent when the save disappears (a party wipe deletes it) or an automatic snapshot fails
+  - Honour Mode being turned off (DisabledSingleSave true inside the save, or profile8.lsf listing it in DisabledSingleSaveSessions) is notified only once
+  - Saves directory: BG3_SAVES_DIR env var > the Steam library whose libraryfolders.vdf lists 1086940 > the default library ~/.local/share/Steam
 """
 import argparse
 import json
@@ -36,10 +36,10 @@ from pathlib import Path
 
 
 def _saves_dir(env: str | None = None, vdf: Path | None = None, home: Path | None = None) -> Path:
-    """存档目录 Story/: 环境变量 BG3_SAVES_DIR > 装着 1086940 的 Steam 库 > 默认库.
+    """The saves directory Story/: BG3_SAVES_DIR env var > the Steam library with 1086940 installed > the default library.
 
-    Proton 前缀 compatdata/1086940 跟着游戏所在的库走, 所以先读 libraryfolders.vdf, 不假定默认库.
-    参数只是给测试替换用的, 平时不传"""
+    The Proton prefix compatdata/1086940 follows the library the game is installed in, so libraryfolders.vdf is read first rather than assuming the default library.
+    The parameters exist only for tests to substitute; normally they are not passed"""
     if env is None:
         env = os.environ.get("BG3_SAVES_DIR")
     if env:
@@ -54,7 +54,7 @@ def _saves_dir(env: str | None = None, vdf: Path | None = None, home: Path | Non
         text = vdf.read_text(encoding="utf-8", errors="replace")
     except OSError:
         text = ""
-    # 每个库一段: "path" "…" { … "apps" { "appid" "大小" … } … }; 取装了 1086940 的第一个库
+    # One section per library: "path" "…" { … "apps" { "appid" "size" … } … }; take the first library that has 1086940 installed
     for m in re.finditer(r'"path"\s+"([^"]+)"(.*?)(?="path"\s+"|\Z)', text, re.S):
         if re.search(r'"1086940"\s+"', m.group(2)):
             return Path(m.group(1).replace("\\\\", "\\")) / rel
@@ -63,11 +63,11 @@ def _saves_dir(env: str | None = None, vdf: Path | None = None, home: Path | Non
 
 SAVES_DIR = _saves_dir()
 BACKUP_ROOT = Path.home() / "backups/bg3-honour"
-PROFILE8 = SAVES_DIR.parent.parent / "profile8.lsf"  # 玩家档案: 荣誉模式被关闭的 session 记在它的 DisabledSingleSaveSessions 里
+PROFILE8 = SAVES_DIR.parent.parent / "profile8.lsf"  # Player profile: sessions whose Honour Mode was turned off are recorded in its DisabledSingleSaveSessions
 ZERO_GUID = "00000000-0000-0000-0000-000000000000"
 KEEP = 50
 STABLE_SECONDS = 1.5
-GAME_PATTERNS = ("bg3.exe", "bg3_dx11.exe", "bg3_vulkan.exe", "LariLauncher.exe", "Baldurs Gate 3/Bin/")  # 最后一条按安装路径兜底, exe 改名也认得
+GAME_PATTERNS = ("bg3.exe", "bg3_dx11.exe", "bg3_vulkan.exe", "LariLauncher.exe", "Baldurs Gate 3/Bin/")  # The last entry is a fallback matching the install path, so a renamed exe is still recognised
 
 
 def log(msg: str) -> None:
@@ -75,7 +75,7 @@ def log(msg: str) -> None:
 
 
 def _log_once(counter: dict, key: str, msg: str) -> int:
-    """同一问题第一次记日志, 之后每 50 次记一次, 不刷屏; 返回这是第几次(调用方据此决定要不要通知)"""
+    """Log the first occurrence of a problem, then once every 50 occurrences, so the log is not spammed; return the occurrence count (the caller decides whether to notify based on it)"""
     n = counter.get(key, 0) + 1
     counter[key] = n
     if n == 1 or n % 50 == 0:
@@ -90,7 +90,7 @@ def honour_saves() -> list[Path]:
 
 
 def folder_signature(save_dir: Path) -> tuple[int, float]:
-    """(总大小, 最新mtime) — 用于判断存档是否在变化"""
+    """(total size, newest mtime) — used to tell whether the save is still changing"""
     size, mtime = 0, 0.0
     for f in save_dir.rglob("*"):
         if f.is_file():
@@ -100,7 +100,7 @@ def folder_signature(save_dir: Path) -> tuple[int, float]:
 
 
 def wait_stable(save_dir: Path, timeout: float = 30.0) -> bool:
-    """等待存档停止写入; 返回是否已稳定"""
+    """Wait for writes to the save to stop; return whether it has stabilised"""
     sig = folder_signature(save_dir)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -118,9 +118,9 @@ def game_running() -> bool:
 
 
 def notify(title: str, body: str, urgency: str = "critical") -> bool:
-    """系统通知(notify-send → freedesktop Notifications, Plasma 原生弹窗).
-    critical 常驻直到用户处理, 只留给"存档消失/恢复失败/需人工处理"; 瞬态失败用 normal.
-    没装 notify-send、没有图形会话或调用失败时返回 False"""
+    """System notification (notify-send → freedesktop Notifications, Plasma's native popup).
+    critical stays on screen until the user handles it and is reserved only for "存档消失/恢复失败/需人工处理"; transient failures use normal.
+    Returns False when notify-send is not installed, there is no graphical session, or the call fails"""
     exe = shutil.which("notify-send")
     if not exe:
         return False
@@ -133,7 +133,7 @@ def notify(title: str, body: str, urgency: str = "critical") -> bool:
 
 
 def require_user() -> bool:
-    """写操作前调用: root 会在游戏存档目录与备份区留下 root 属主文件, 游戏和守护都写不了"""
+    """Called before write operations: running as root would leave root-owned files in the game saves directory and the backup area, which neither the game nor the daemon could write"""
     if os.geteuid() == 0:
         log("拒绝: 不要以 root 运行, 会在游戏存档目录和备份区留下 root 文件")
         return False
@@ -141,13 +141,13 @@ def require_user() -> bool:
 
 
 def file_md5(path: Path) -> str | None:
-    """文件 md5; 文件不存在返回 None"""
+    """md5 of a file; None when the file does not exist"""
     import hashlib
     return hashlib.md5(path.read_bytes()).hexdigest() if path.exists() else None
 
 
 def fsync_path(path: Path, is_dir=False) -> None:
-    """把一个文件(或目录)已写的数据刷到磁盘; rename 之前不做这步, 断电后可能得到零长度文件"""
+    """Flush a file's (or directory's) already-written data to disk; skipping this before a rename can yield zero-length files after power loss"""
     fd = os.open(path, os.O_RDONLY | (os.O_DIRECTORY if is_dir else 0))
     try:
         os.fsync(fd)
@@ -159,14 +159,14 @@ def fsync_tree(root: Path) -> None:
     for f in root.rglob("*"):
         if f.is_file():
             fsync_path(f)
-    for f in sorted(root.rglob("*"), reverse=True):  # 子目录也要: 目录项的持久化不随文件 fsync
+    for f in sorted(root.rglob("*"), reverse=True):  # Subdirectories too: a directory entry is not persisted by fsyncing its files
         if f.is_dir():
             fsync_path(f, True)
     fsync_path(root, True)
 
 
 def write_json(path: Path, obj) -> None:
-    """原子写 JSON: 先写 .tmp 并 fsync, 再 rename 覆盖; 中断只会留下 .tmp, 不会留下半截 JSON"""
+    """Atomically write JSON: write .tmp and fsync first, then rename over it; an interruption only leaves a .tmp, never half a JSON file"""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -176,7 +176,7 @@ def write_json(path: Path, obj) -> None:
 
 
 def folder_manifest(root: Path) -> dict:
-    """{相对路径: [大小, md5]}; 只跳过快照根目录的 _manifest.json 与 *.tmp 残留(存档内容里以 _ 开头的文件照算)"""
+    """{relative path: [size, md5]}; only the snapshot root's _manifest.json and leftover *.tmp are skipped (files starting with _ inside save content still count)"""
     out = {}
     for f in sorted(root.rglob("*")):
         if f.is_file() and not (f.parent == root and (f.name == "_manifest.json" or f.name.endswith(".tmp"))):
@@ -185,7 +185,7 @@ def folder_manifest(root: Path) -> dict:
 
 
 def verify_tree(root: Path, manifest: dict) -> str | None:
-    """目录内容与清单逐一比对(文件集合 + 大小 + md5); 一致返回 None, 否则返回差异说明"""
+    """Compare directory contents against the manifest item by item (file set + size + md5); None when they match, otherwise a description of the differences"""
     actual = folder_manifest(root)
     if actual == manifest:
         return None
@@ -196,12 +196,12 @@ def verify_tree(root: Path, manifest: dict) -> str | None:
 
 
 _VERIFY_LSV = None
-_LSV_CHECK_UNAVAILABLE = False  # 解包器没加载上时为 True: verify 会标注"未做结构校验"
+_LSV_CHECK_UNAVAILABLE = False  # True when the unpacker could not be loaded: verify then flags "未做结构校验"
 _INSPECTOR = None
 
 
 def inspector():
-    """延迟加载解包器模块(解析逻辑归 bg3-save-inspect.py); 加载不了返回 None, 调用方降级"""
+    """Lazily load the unpacker module (parsing logic belongs to bg3-save-inspect.py); return None when it cannot be loaded and let the caller degrade"""
     global _INSPECTOR, _LSV_CHECK_UNAVAILABLE
     if _INSPECTOR is None:
         try:
@@ -219,12 +219,12 @@ def inspector():
     return _INSPECTOR or None
 
 
-_VERIFY_LSV = None  # 结构校验函数: 测试可注入(设为可调用对象); 默认从解包器取 verify_lsv
+_VERIFY_LSV = None  # Structural check function: tests may inject one (set a callable); by default verify_lsv is taken from the unpacker
 
 
 def lsv_error(path: Path) -> str | None:
-    """.lsv 结构校验(解析逻辑归 bg3-save-inspect.py); 返回 None 表示通过.
-    解包器加载不了时跳过该项(返回 None), 不因此拒绝正常快照"""
+    """.lsv structural check (parsing logic belongs to bg3-save-inspect.py); None means it passed.
+    Skipped (returns None) when the unpacker cannot be loaded, so a healthy snapshot is not rejected for that"""
     global _VERIFY_LSV
     if _VERIFY_LSV is None:
         mod = inspector()
@@ -233,12 +233,12 @@ def lsv_error(path: Path) -> str | None:
         _VERIFY_LSV = mod.verify_lsv
     try:
         return _VERIFY_LSV(path)
-    except Exception as e:  # 校验器自己的 bug 不能炸掉快照
+    except Exception as e:  # A bug in the checker itself must not blow up the snapshot
         return f"校验异常: {e!r}"
 
 
 def profile_disabled_sessions() -> list[str]:
-    """档案 profile8.lsf 的 DisabledSingleSaveSessions: 已关闭荣誉模式的 session GUID(小写); 读不到返回 []"""
+    """DisabledSingleSaveSessions from the profile8.lsf profile: session GUIDs (lowercase) whose Honour Mode was turned off; [] when it cannot be read"""
     mod = inspector()
     if mod is None or not PROFILE8.exists():
         return []
@@ -253,8 +253,8 @@ _PROFILE_ERRORS: dict[str, int] = {}
 
 
 def save_honour_off(lsv: Path) -> dict:
-    """存档内的荣誉模式状态(只读 .lsv 里的 meta.lsf): {leader, session, single_save_disabled, dishonor, off}
-    off = DisabledSingleSave 为真 或 DishonorDifficultySelection 不是零 GUID; 读不到返回 {}"""
+    """Honour Mode state inside the save (read-only, from meta.lsf in the .lsv): {leader, session, single_save_disabled, dishonor, off}
+    off = DisabledSingleSave is true, or DishonorDifficultySelection is not the zero GUID; {} when it cannot be read"""
     mod = inspector()
     if mod is None or not lsv.exists():
         return {}
@@ -275,8 +275,8 @@ def _warn_honour_off(save_name: str, why: str) -> None:
 
 
 def exchange_dirs(a: Path, b: Path) -> bool:
-    """renameat2(RENAME_EXCHANGE): 原子交换两个目录, 任何时刻两个路径上都各有完整目录.
-    内核或文件系统不支持时返回 False, 调用方退化为两次 rename"""
+    """renameat2(RENAME_EXCHANGE): atomically exchange two directories; at every instant both paths hold a complete directory.
+    Returns False when the kernel or filesystem does not support it, and the caller falls back to two renames"""
     import ctypes
     try:
         libc = ctypes.CDLL("libc.so.6", use_errno=True)
@@ -289,7 +289,7 @@ def exchange_dirs(a: Path, b: Path) -> bool:
     return fn(AT_FDCWD, str(a).encode(), AT_FDCWD, str(b).encode(), RENAME_EXCHANGE) == 0
 
 
-_FAULT = {"at": None}  # 测试用: 设成某个检查点名, 走到那里就抛错, 模拟断电/被杀
+_FAULT = {"at": None}  # For tests: set to a checkpoint name; reaching it raises, simulating power loss or a kill
 
 
 def _fault(point: str) -> None:
@@ -299,7 +299,7 @@ def _fault(point: str) -> None:
 
 
 def _valid_or_none(snap: Path, logger=log) -> Path | None:
-    """已存在的同名快照: 完好就返回它, 否则记一条日志返回 None(不把坏快照当结果)"""
+    """A same-named snapshot that already exists: return it when intact, otherwise log one line and return None (a broken snapshot is not treated as the result)"""
     problem = verify_snapshot(snap)
     if problem is not None:
         logger(f"警告: 已存在的快照 {snap.name} 校验不过({problem}), 不当作本次结果")
@@ -309,7 +309,7 @@ def _valid_or_none(snap: Path, logger=log) -> Path | None:
 
 
 def _refresh_manifest(snap: Path, thumb_updated=False) -> None:
-    """重写快照的 _manifest.json(去重替换截图后调用); 保留原 created, 记录 thumb_updated"""
+    """Rewrite a snapshot's _manifest.json (called after dedup replaces the screenshot); keeps the original created and records thumb_updated"""
     p = snap / "_manifest.json"
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
@@ -325,13 +325,13 @@ def _refresh_manifest(snap: Path, thumb_updated=False) -> None:
 
 
 def snapshot(save_dir: Path, reason: str) -> Path | None:
-    """把存档文件夹快照到备份区, 返回快照目录; 任何一步不过都返回 None 且不留残骸.
-    等稳定 → 去重 → 复制到 .tmp → 结构校验 + 复制期间未再写入 → 写清单 → fsync → 原子改名"""
+    """Snapshot a save folder into the backup area and return the snapshot directory; any step that fails returns None and leaves no debris.
+    Wait for stable → dedup → copy to .tmp → structural check + no further writes during the copy → write the manifest → fsync → atomic rename"""
     if not require_user():
         return None
     t = datetime.now()
     dest = BACKUP_ROOT / save_dir.name / t.strftime("%Y%m%d-%H%M%S")
-    for _ in range(60):  # 同一秒已有快照(GUI 与守护撞车)就顺延一秒, 不把旧快照当结果返回
+    for _ in range(60):  # A snapshot already exists in that second (GUI and daemon racing): postpone by one second instead of returning the old snapshot as the result
         if not dest.exists():
             break
         t += timedelta(seconds=1)
@@ -339,12 +339,12 @@ def snapshot(save_dir: Path, reason: str) -> Path | None:
     else:
         log(f"跳过: {save_dir.name} 一分钟内已有 60 份快照, 不再追加")
         return None
-    tmp = dest.with_name(f"{dest.name}.{time.time_ns()}.tmp")  # 每次调用唯一, 并发/多进程不互删
+    tmp = dest.with_name(f"{dest.name}.{time.time_ns()}.tmp")  # Unique per call, so concurrent processes do not delete each other's
     if not wait_stable(save_dir):
         log(f"警告: {save_dir.name} 持续写入超时, 放弃本次快照")
         return None
-    sig = folder_signature(save_dir)  # 稳定后的签名; 复制期间再变说明游戏在写, 这份不能要
-    # 内容去重: 现场存档与最近一份备份相同时不新建快照, 只把截图换成最新的
+    sig = folder_signature(save_dir)  # Signature once stable; if it changes again during the copy the game is writing, and this copy is unusable
+    # Content dedup: when the live save matches the latest backup, no new snapshot is created; only the screenshot is replaced with the newest one
     snaps = snapshots_for(save_dir.name)
     live_lsv, live_webp = save_dir / "HonourMode.lsv", save_dir / "HonourMode.WebP"
     if snaps and live_lsv.exists():
@@ -353,11 +353,11 @@ def snapshot(save_dir: Path, reason: str) -> Path | None:
             thumb = latest / "HonourMode.WebP"
             if live_webp.exists() and (not thumb.exists() or
                                        thumb.read_bytes() != live_webp.read_bytes()):
-                tmp_thumb = thumb.with_name("_thumb.tmp")  # _ 前缀: 中断残留不会被清单计入, 也会被 cleanup 清掉
+                tmp_thumb = thumb.with_name("_thumb.tmp")  # The _ prefix: an interrupted leftover is not counted by the manifest and gets cleaned up
                 shutil.copy2(live_webp, tmp_thumb)
                 fsync_path(tmp_thumb)
                 tmp_thumb.replace(thumb)
-                _refresh_manifest(latest, thumb_updated=True)  # 截图变了清单也要跟着变, 否则 verify/恢复预检会误判
+                _refresh_manifest(latest, thumb_updated=True)  # The manifest must follow the changed screenshot, or verify and the restore pre-check misjudge
                 log(f"跳过: 存档内容与最近备份 {latest.name} 相同, 只更新了截图")
             else:
                 log(f"跳过: 存档内容与最近备份 {latest.name} 相同, 未重复创建")
@@ -387,9 +387,9 @@ def snapshot(save_dir: Path, reason: str) -> Path | None:
                    {"created": datetime.now().isoformat(timespec="seconds"), "files": folder_manifest(tmp)})
         fsync_tree(tmp)
         _fault("before_snapshot_rename")
-        if not (tmp / "HonourMode.lsv").exists():  # 并发进程可能删过我们的 .tmp(老版本残留路径), 绝不能落地空壳
+        if not (tmp / "HonourMode.lsv").exists():  # A concurrent process may have deleted our .tmp (an old-version leftover path); an empty shell must never land
             raise FileNotFoundError("暂存目录里没有 HonourMode.lsv")
-        if dest.exists():  # 另一进程(GUI/守护)同一秒先落地了: 它有效就算数, 我们的丢弃
+        if dest.exists():  # Another process (GUI/daemon) landed first in the same second: if theirs is valid it counts and ours is discarded
             shutil.rmtree(tmp, ignore_errors=True)
             return _valid_or_none(dest, log)
         try:
@@ -419,7 +419,7 @@ def snapshots_for(save_name: str) -> list[Path]:
 
 
 def backup_save_names() -> list[str]:
-    """备份区里的存档名(按名排序); _ 开头的是附属目录(_replaced 等)不是快照, 排除"""
+    """Save names in the backup area (sorted by name); entries starting with _ are auxiliary directories (_replaced etc.), not snapshots, and are excluded"""
     if not BACKUP_ROOT.is_dir():
         return []
     return sorted(d.name for d in BACKUP_ROOT.iterdir()
@@ -427,7 +427,7 @@ def backup_save_names() -> list[str]:
 
 
 def save_label(save_name: str) -> str:
-    """存档的可读名: GUI 写在备份区 _labels.json 里的主控角色名, 没有就用存档名前 8 位"""
+    """Readable name for a save: the party leader name the GUI wrote to _labels.json in the backup area, otherwise the first 8 characters of the save name"""
     try:
         label = json.loads((BACKUP_ROOT / "_labels.json").read_text(encoding="utf-8")).get(save_name)
         if label:
@@ -438,23 +438,23 @@ def save_label(save_name: str) -> str:
 
 
 def prune(save_name: str, protect: str | None = None) -> int:
-    """按时间保留最新 KEEP 份, 返回删除数量; protect 是刚落地的快照名, 时钟回拨时也不会被当旧货删"""
+    """Keep the newest KEEP snapshots by time and return the number deleted; protect is the just-landed snapshot name, which is not deleted as stale even if the clock rolls back"""
     snaps = snapshots_for(save_name)
     victims = [p for p in snaps[:-KEEP] if p.name != protect] if len(snaps) > KEEP else []
     for v in victims:
         try:
             shutil.rmtree(v)
         except FileNotFoundError:
-            pass  # 刚被 GUI 移进回收站, 不算失败
+            pass  # Just moved into the recycle bin by the GUI, not a failure
     if victims:
         log(f"轮转: 删除 {len(victims)} 份旧备份 (保留 {len(snaps) - len(victims)})")
     return len(victims)
 
 
 def cleanup_stale_tmp() -> int:
-    """清掉备份区里残留的半截产物, 只动修改时间超过 1 小时的; 返回清理数量.
-    目标: *.tmp 目录与文件(含 _journal/、根目录)、_staging/*(未完结日志引用的除外)、没有 HonourMode.lsv 的
-    空壳快照目录、7 天前已到终态的恢复日志. 守护启动时与每小时跑一次"""
+    """Clean up half-finished leftovers in the backup area, touching only entries whose mtime is over 1 hour old; return the number cleaned.
+    Targets: *.tmp directories and files (including _journal/ and the root), _staging/* (except those referenced by an unfinished journal),
+    empty-shell snapshot directories without HonourMode.lsv, and restore journals that reached a terminal state 7 days ago. Runs at daemon startup and once an hour"""
     if not BACKUP_ROOT.is_dir() or not require_user():
         return 0
     n, cutoff = 0, time.time() - 3600
@@ -473,7 +473,7 @@ def cleanup_stale_tmp() -> int:
     stale = list(BACKUP_ROOT.glob("*/*.tmp")) + list(BACKUP_ROOT.glob("*/*/*.tmp")) + list(BACKUP_ROOT.glob("*.tmp"))
     stale += list((BACKUP_ROOT / "_journal").glob("*.tmp"))
     stale += [p for p in (BACKUP_ROOT / "_staging").glob("*") if p.is_dir() and p.name not in active]
-    for save_dir in BACKUP_ROOT.glob("*__HonourMode"):  # 空壳快照(没有 .lsv): 空的或只剩清单的删, 带其它文件的挪到 _replaced 留证
+    for save_dir in BACKUP_ROOT.glob("*__HonourMode"):  # Empty-shell snapshots (no .lsv): empty ones or those with only a manifest left are deleted, ones with other files are moved to _replaced as evidence
         for p in save_dir.iterdir():
             if p.is_dir() and not p.name.endswith(".tmp") and not p.name.startswith("_") and not (p / "HonourMode.lsv").exists():  # noqa: E501
                 if p.stat().st_mtime < cutoff:
@@ -502,8 +502,8 @@ def cleanup_stale_tmp() -> int:
 
 
 def prune_replaced(keep: int = 20, protect: str | None = None) -> int:
-    """_replaced 只保留最近 keep 次替换下来的现场存档(备份区才是安全网, 这里只是后悔药); 返回删除数量.
-    protect 是这次刚替换下来的那份, 时钟回拨时也不会被当旧货删"""
+    """_replaced keeps only the most recent keep replaced live saves (the backup area is the safety net, this is merely an undo); return the number deleted.
+    protect is the one just replaced this time, which is not deleted as stale even if the clock rolls back"""
     d = BACKUP_ROOT / "_replaced"
     if not d.is_dir() or not require_user():
         return 0
@@ -516,7 +516,7 @@ def prune_replaced(keep: int = 20, protect: str | None = None) -> int:
 
 def cmd_backup(args):
     saves = honour_saves()
-    only = getattr(args, "save", None)  # GUI 选了某一局时只备份它; 不指定则备份全部
+    only = getattr(args, "save", None)  # When the GUI picks one run, back up only that one; otherwise back up all
     if only:
         saves = [s for s in saves if s.name == only]
         if not saves:
@@ -534,27 +534,27 @@ def cmd_watch(args):
     if not require_user():
         return 1
     try:
-        for note in recover_journal():  # 必须先于 cleanup_stale_tmp: _staging 里可能还有旧现场存档的唯一副本
+        for note in recover_journal():  # Must run before cleanup_stale_tmp: _staging may still hold the only copy of the old live save
             log(note)
-    except Exception as e:  # 复原出错不能让守护进入 systemd 重启循环; 下次巡检再试
+    except Exception as e:  # A recovery failure must not put the daemon into a systemd restart loop; retry on the next patrol
         log(f"错误: 启动复原异常: {e}")
     try:
         cleanup_stale_tmp()
-    except Exception as e:  # 清理出问题不能挡住守护启动
+    except Exception as e:  # A cleanup failure must not block daemon startup
         log(f"错误: 启动清理异常: {e}")
     log(f"守护模式启动: 监控 {SAVES_DIR} (每 {args.interval}s 检查, 保留 {KEEP} 份)")
     last_sig: dict[str, tuple[int, float]] = {}
     existed: set[str] = set()
     errors: dict[str, int] = {}
     last_housekeeping = time.monotonic()
-    profile_stamp, warned = None, set()  # 档案 mtime 变化才重读; 每局只通知一次, 存档消失后重新武装
+    profile_stamp, warned = None, set()  # Reread the profile only when its mtime changes; notify once per run, re-arm after the save disappears
     while True:
         try:
-            locked = restore_lock_save()  # 正在恢复的那一局: 不报警、不快照
+            locked = restore_lock_save()  # The run currently being restored: no alarm, no snapshot
             saves = honour_saves()
             names = {s.name for s in saves}
             for name in existed - names:
-                if name == locked or name == restore_lock_save():  # 决策点再看一眼锁, 循环顶部那次可能已过期
+                if name == locked or name == restore_lock_save():  # Check the lock again at the decision point; the one read at the top of the loop may already be stale
                     continue
                 snaps = snapshots_for(name)
                 latest = snaps[-1].name if snaps else "无"
@@ -564,24 +564,24 @@ def cmd_watch(args):
                               f"最近备份: {latest}。团灭或手动删除都会这样; "
                               f"退出游戏后打开「荣誉救星」即可恢复。"):
                     log("提示: 未安装 notify-send, 无法发系统通知")
-            # 被锁的那一局若在锁期间消失, 先留在 existed 里: 解锁后还没回来就补报警
+            # If the locked run disappears while locked, keep it in existed for now: alarm once the lock is released and it still has not come back
             existed = (names | {locked}) if locked in existed else names
             stamp = PROFILE8.stat().st_mtime_ns if PROFILE8.exists() else None
-            if stamp != profile_stamp:  # 档案变了: 看本局是否被列进 DisabledSingleSaveSessions
+            if stamp != profile_stamp:  # The profile changed: check whether this run is listed in DisabledSingleSaveSessions
                 profile_stamp = stamp
                 disabled = set(profile_disabled_sessions())
                 for s in saves:
                     listed = s.name.split("__")[0] in disabled
                     if not listed and s.name in warned and not save_honour_off(s / "HonourMode.lsv").get("off"):
-                        warned.discard(s.name)  # 档案不再列它、存档内也没标记: 重新武装, 再被列进来时再提醒
+                        warned.discard(s.name)  # The profile no longer lists it and the save carries no flag: re-arm, and warn again if it gets listed again
                     if listed and s.name not in warned:
                         warned.add(s.name)
                         _warn_honour_off(s.name, "档案 profile8.lsf 把这一局列进了 DisabledSingleSaveSessions")
-            warned &= names  # 存档消失后重新武装, 再出现(或被恢复)时再提醒一次
+            warned &= names  # Re-arm after the save disappears, and warn once more when it reappears (or is restored)
             for s in saves:
                 try:
                     sig = folder_signature(s)
-                    first = s.name not in last_sig  # 首见(含守护停机期间的变化)也快照一次, 去重会消化没变的
+                    first = s.name not in last_sig  # First sight (including changes while the daemon was down) also snapshots once; dedup absorbs the unchanged ones
                     if s.name != locked and s.name != restore_lock_save() and (first or sig != last_sig[s.name]):
                         errors.pop(s.name, None)
                         dest = snapshot(s, "启动补拍" if first else "自动")
@@ -593,13 +593,13 @@ def cmd_watch(args):
                             warned.add(s.name)
                             _warn_honour_off(s.name, "存档内 DisabledSingleSave 为真(已被转为自定义模式)")
                     last_sig[s.name] = sig
-                except Exception as e:  # 一局的意外不能拖垮其它局; 只在第一次通知, 不每轮弹窗
+                except Exception as e:  # An accident in one run must not drag down the others; notify only on the first occurrence, no popup every round
                     if _log_once(errors, s.name, f"错误: 自动快照异常: {e}") == 1:
                         notify(f"{save_label(s.name)} 的自动备份出错", f"{e}", urgency="normal")
         except Exception as e:
             log(f"错误: 守护循环异常: {e}")
         time.sleep(args.interval)
-        if time.monotonic() - last_housekeeping > 3600:  # 每小时: 清残留 + 复原未竟恢复(GUI 被杀时由守护补做)
+        if time.monotonic() - last_housekeeping > 3600:  # Hourly: clean leftovers + recover unfinished restores (the daemon finishes what a killed GUI left behind)
             last_housekeeping = time.monotonic()
             try:
                 for note in recover_journal():
@@ -636,11 +636,11 @@ def cmd_list(args):
 
 
 class RestoreError(Exception):
-    """恢复流程里可预期的问题; 捕获后自动回滚"""
+    """An anticipated problem in the restore flow; caught and rolled back automatically"""
 
 
 class _Crash(RuntimeError):
-    """测试用: 模拟断电/被杀, 穿过所有 except 只留日志在现场"""
+    """For tests: simulates power loss or a kill; passes through every except handler, leaving only the journal on disk"""
 
 
 def restore_lock_path() -> Path:
@@ -648,7 +648,7 @@ def restore_lock_path() -> Path:
 
 
 def _pid_alive(pid) -> bool:
-    """进程还在吗: kill(pid, 0) 报 ESRCH 是不在, 报 EPERM 是在但属于别的用户"""
+    """Is the process alive: kill(pid, 0) raising ESRCH means gone, raising EPERM means alive but owned by another user"""
     try:
         os.kill(int(pid), 0)
         return True
@@ -666,7 +666,7 @@ def write_lock(save_name: str, stamp: str | None = None) -> None:
 
 
 def remove_lock() -> None:
-    """摘锁: 只摘自己上的, 或持锁进程已经不在的"""
+    """Remove the lock: only one taken by ourselves, or one whose holder is already gone"""
     p = restore_lock_path()
     try:
         d = json.loads(p.read_text(encoding="utf-8"))
@@ -680,7 +680,7 @@ def remove_lock() -> None:
 
 
 def _lock_info() -> dict | None:
-    """活锁的信息: 持锁进程还在、锁没超过 24 小时(PID 复用兜底)、且其日志没到终态; 否则 None"""
+    """Info about a live lock: the holder is alive, the lock is under 24 hours old (a guard against PID reuse), and its journal has not reached a terminal state; otherwise None"""
     try:
         d = json.loads(restore_lock_path().read_text(encoding="utf-8"))
     except Exception:
@@ -690,9 +690,9 @@ def _lock_info() -> dict | None:
     try:
         since = datetime.fromisoformat(d.get("since") or "")
         if (datetime.now() - since).total_seconds() > 86400:
-            return None  # PID 复用兜底: 一天以上还活着的恢复不可信
+            return None  # Guard against PID reuse: a restore still alive after more than a day is not credible
     except Exception:
-        pass  # 没有/解析不了 since 就只看进程在不在
+        pass  # Without since, or when it cannot be parsed, only process liveness matters
     stamp = d.get("journal")
     if stamp:
         try:
@@ -705,7 +705,7 @@ def _lock_info() -> dict | None:
 
 
 def restore_lock_save() -> str | None:
-    """当前恢复锁对应的存档名; 没有锁、或持锁进程已经不在了, 返回 None"""
+    """The save name the current restore lock belongs to; None when there is no lock or the holder is already gone"""
     d = _lock_info()
     return d.get("save") if d else None
 
@@ -723,17 +723,17 @@ def write_journal(stamp: str, data: dict) -> None:
 
 
 def _drop_staging(staging: Path) -> None:
-    """清掉这次恢复的暂存目录; _staging 空了也一并摘掉"""
+    """Remove this restore's staging directory; drop _staging as well once it is empty"""
     shutil.rmtree(staging.parent, ignore_errors=True)
     try:
         if staging_dir().exists() and not any(staging_dir().iterdir()):
             staging_dir().rmdir()
     except OSError:
-        pass  # 非空或没权限都无妨: 下次清理再试, 不能因此炸掉调用方
+        pass  # Non-empty or no permission is fine: the next cleanup retries; this must not blow up the caller
 
 
 def load_manifest_state(snap: Path):
-    """返回 (状态, files): ("ok", dict) / ("missing", None) / ("corrupt", None). 损坏不等于缺失, 调用方要区分"""
+    """Return (state, files): ("ok", dict) / ("missing", None) / ("corrupt", None). Corrupt is not the same as missing; callers must distinguish"""
     p = snap / "_manifest.json"
     if not p.exists():
         return "missing", None
@@ -747,12 +747,12 @@ def load_manifest_state(snap: Path):
 
 
 def load_manifest(snap: Path) -> dict | None:
-    """读快照落地时写的 _manifest.json(只要 files 字典); 缺失或损坏返回 None"""
+    """Read the _manifest.json written when the snapshot landed (only the files dict); None when missing or corrupt"""
     return load_manifest_state(snap)[1]
 
 
 def verify_snapshot(snap: Path) -> str | None:
-    """一份快照的完整体检(只读): LSPK 结构校验 + 与落地清单逐文件比对; 返回 None 表示完好"""
+    """A full read-only health check of one snapshot: LSPK structural check + file-by-file comparison against the landed manifest; None means intact"""
     lsv = snap / "HonourMode.lsv"
     if not lsv.exists():
         return "缺少 HonourMode.lsv"
@@ -770,8 +770,8 @@ def verify_snapshot(snap: Path) -> str | None:
 
 
 def _clear_dest(dest: Path, manifest: dict, replaced: Path) -> None:
-    """清掉现场路径上"我们的副本": 内容与清单一致才删; 不一致的(游戏/Steam 在窗口里写了新东西)绝不能删,
-    挪到 _replaced/<戳>-prerollback 留证"""
+    """Remove "our copy" on the live path: delete only when its contents match the manifest; anything else (the game/Steam wrote something new during the window) must never be deleted,
+    it is moved to _replaced/<stamp>-prerollback as evidence"""
     if not dest.exists():
         return
     if verify_tree(dest, manifest) is None:
@@ -784,24 +784,24 @@ def _clear_dest(dest: Path, manifest: dict, replaced: Path) -> None:
 
 
 def rollback_restore(j: dict) -> str:
-    """恢复中途失败后的复原: 让现场回到恢复前的样子. 返回 rolled_back / incomplete
-    全靠内容识别哪个目录是旧现场存档(清单比对), 不靠位置猜"""
+    """Recovery after a mid-restore failure: put the live save back the way it was before the restore. Returns rolled_back / incomplete
+    Which directory is the old live save is decided purely by content (manifest comparison), never guessed from position"""
     dest, staging, replaced = Path(j["dest"]), Path(j["staging"]), Path(j["replaced"])
     live_before = j.get("live_before")
     try:
         if dest.exists() and live_before is not None and verify_tree(dest, live_before) is None:
-            return "rolled_back"  # 现场原封未动
-        if live_before is None:  # 恢复前就没有现场存档: 去掉副本, 回到团灭状态(备份还在)
+            return "rolled_back"  # The live save was never touched
+        if live_before is None:  # There was no live save before the restore: drop the copy and return to the party-wipe state (the backups remain)
             _clear_dest(dest, j["manifest"], replaced)
             return "rolled_back"
         olds = [p for p in (replaced, staging) if p.exists() and verify_tree(p, live_before) is None]
-        if not olds:  # 旧档找不到就绝不动现场路径上的任何东西
+        if not olds:  # When the old save cannot be found, never touch anything on the live path
             return "incomplete"
-        _clear_dest(dest, j["manifest"], replaced)  # 走到这里 dest 只可能是没通过校验的新副本, 但仍按内容核对
+        _clear_dest(dest, j["manifest"], replaced)  # Reaching here, dest can only be a new copy that failed verification, but it is still checked by content
         olds[0].rename(dest)
         fsync_path(dest.parent, True)
         if replaced.parent.exists() and not any(replaced.parent.iterdir()):
-            replaced.parent.rmdir()  # 这次恢复没留下被替换的存档, 不留空目录
+            replaced.parent.rmdir()  # This restore left no replaced save behind; do not keep an empty directory
         return "rolled_back" if verify_tree(dest, live_before) is None else "incomplete"
     except Exception as e:
         log(f"⚠️ 自动复原遇到问题: {e}")
@@ -809,10 +809,10 @@ def rollback_restore(j: dict) -> str:
 
 
 def recover_journal() -> list[str]:
-    """完成或回滚上次没做完的恢复(断电/被杀). 幂等, 守护与 GUI 启动时调用. 返回处理说明.
-    判断全靠内容: dest 是新副本/旧现场, staging 是新副本/旧现场, replaced 是旧现场, 逐一比对清单;
-    日志阶段还停在 copying 的, 现场存档一个字节都没动过, 只需清理暂存;
-    持锁进程还活着且不是自己的, 这份日志是别人正在进行的恢复, 不碰"""
+    """Complete or roll back the last unfinished restore (power loss or a kill). Idempotent, called at daemon and GUI startup. Returns notes about what was done.
+    Every decision is by content: whether dest is the new copy or the old live save, whether staging is the new copy or the old live save, whether replaced is the old live save, each compared against its manifest;
+    a journal whose phase is still copying never touched a byte of the live save, so cleaning the staging is enough;
+    when the lock holder is still alive and is not ourselves, that journal is someone else's restore in progress and is left alone"""
     notes = []
     if not require_user():
         return ["以 root 运行, 未复原上次未竟的恢复(请以普通用户运行守护或 GUI)"]
@@ -826,11 +826,11 @@ def recover_journal() -> list[str]:
             continue
         dest, staging, replaced = Path(j["dest"]), Path(j["staging"]), Path(j["replaced"])
         if j.get("phase") in ("done", "rolled_back", "aborted"):
-            staging.parent.exists() and shutil.rmtree(staging.parent, ignore_errors=True)  # 崩在写 done 之后的暂存残留
+            staging.parent.exists() and shutil.rmtree(staging.parent, ignore_errors=True)  # Staging leftover after a crash that happened after the done write
             continue
         info = _lock_info()
         if info and info.get("save") == j["save"] and info.get("pid") != os.getpid():
-            continue  # 别人的恢复还在进行
+            continue  # Someone else's restore is still in progress
         manifest, live_before, had_live = j["manifest"], j.get("live_before"), j.get("had_live")
         outcome = "incomplete"
         try:
@@ -845,21 +845,21 @@ def recover_journal() -> list[str]:
                                       and verify_tree(staging, live_before) is None)
                 replaced_is_old = bool(had_live and replaced.exists() and
                                        (live_before is None or verify_tree(replaced, live_before) is None))
-                if dest_is_new:  # 新副本已就位; 交换后旧现场还躺在 staging 的话归档到 _replaced
+                if dest_is_new:  # The new copy is in place; if the old live save still lies in staging after the exchange, archive it to _replaced
                     if had_live and not replaced.exists() and staging_is_old:
                         replaced.parent.mkdir(parents=True, exist_ok=True)
                         staging.rename(replaced)
                         fsync_path(replaced.parent, True)
                     outcome = "done"
-                elif dest_is_old:  # 还没动现场就中断
+                elif dest_is_old:  # Interrupted before the live save was touched
                     outcome = "aborted"
-                elif staging_is_new:  # 新副本在暂存, 现场已空或是坏副本: 放进去(旧档已在 _replaced)
+                elif staging_is_new:  # The new copy is in staging while the live path is empty or holds a bad copy: put it in place (the old save is already in _replaced)
                     _clear_dest(dest, manifest, replaced)
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     staging.rename(dest)
                     fsync_path(dest.parent, True)
                     outcome = "done"
-                elif had_live and (replaced_is_old or staging_is_old):  # 新副本没了/坏了, 旧档在手: 回滚
+                elif had_live and (replaced_is_old or staging_is_old):  # The new copy is gone or broken, the old save is at hand: roll back
                     _clear_dest(dest, manifest, replaced)
                     (replaced if replaced_is_old else staging).rename(dest)
                     fsync_path(dest.parent, True)
@@ -883,7 +883,7 @@ def recover_journal() -> list[str]:
         }.get(outcome, f"{label}: 上次恢复中断且无法自动复原, 请检查 {dest}"))
         if outcome == "incomplete":
             notify(f"{label} 的恢复需要人工处理", f"自动复原失败, 现场存档目录: {dest}; 旧存档可能在 {replaced}")
-    remove_lock()  # 只会摘自己上的或持锁进程已不在的
+    remove_lock()  # Only removes one taken by ourselves or whose holder is already gone
     return notes
 
 
@@ -893,7 +893,7 @@ def cmd_restore(args):
     saves = honour_saves()
     chosen_name = getattr(args, "save", None)
     if chosen_name:
-        # GUI 把所选备份所属的存档名显式传进来; 指定了就写回它, 现场有没有这个存档都一样
+        # The GUI passes in the save name owning the selected backup explicitly; when given, that save is written back to, whether or not it exists live
         if ("/" in chosen_name or chosen_name.startswith(("_", "."))
                 or not chosen_name.endswith("__HonourMode")):
             log(f"✋ 存档名不合法: {chosen_name} (应是 Story/ 下以 __HonourMode 结尾的单段目录名)")
@@ -921,7 +921,7 @@ def cmd_restore(args):
         log(f"{target_name} 没有备份")
         return 1
     want = getattr(args, "snap", None)
-    if want is not None:  # 按目录名选(GUI 用): 只接受这里枚举出来的名字, 不是路径
+    if want is not None:  # Select by directory name (used by the GUI): only names enumerated here are accepted, not paths
         matches = [p for p in snaps if p.name == want]
         if len(matches) != 1:
             log(f"✋ 没有名为 {want} 的备份")
@@ -940,7 +940,7 @@ def cmd_restore(args):
         log(f"[dry-run] 将把 {chosen} 复制回 {dest}"
             + ("(现场存档会先移入 _replaced)" if dest.exists() else "(现场没有这一局的存档, 将重建)"))
         return 0
-    # 预检: 备份本身必须完好, 否则一个字节都不碰现场
+    # Pre-check: the backup itself must be intact, otherwise not a single byte of the live save is touched
     problem = verify_snapshot(chosen)
     if problem is not None:
         log(f"✋ 备份 {chosen.name} 校验不过({problem}), 没有改动任何文件")
@@ -963,7 +963,7 @@ def cmd_restore(args):
                    live_before=None, phase="copying",
                    started=datetime.now().isoformat(timespec="seconds"))
     try:
-        write_lock(target_name, stamp)  # 锁与日志都在 try 里: 写失败也会在 finally 摘锁
+        write_lock(target_name, stamp)  # Both the lock and the journal are inside try: even when writing fails, finally removes the lock
         write_journal(stamp, journal)
         staging.parent.mkdir(parents=True)
         shutil.copytree(chosen, staging, ignore=lambda d, names: ["_manifest.json"] if Path(d) == chosen else [])
@@ -979,7 +979,7 @@ def cmd_restore(args):
         if dest.exists():
             replaced.parent.mkdir(parents=True, exist_ok=True)
             if exchange_dirs(dest, staging):
-                # 零窗口: 这一瞬间起 dest 已是新副本, 旧现场目录到了 staging 路径上
+                # Zero window: from this instant on dest is the new copy and the old live directory sits on the staging path
                 _fault("after_exchange")
                 staging.rename(replaced)
                 fsync_path(replaced.parent, True)
@@ -998,7 +998,7 @@ def cmd_restore(args):
         journal["phase"] = "done"
         try:
             write_journal(stamp, journal)
-        except Exception as e:  # 恢复已经完成并复核过, 日志写不回去不该把它回滚掉
+        except Exception as e:  # The restore is already complete and re-verified; failing to write the journal back must not roll it back
             log(f"提示: 恢复已完成, 但日志写回失败({e}); 下次启动的复原会按内容判定为 done")
     except _Crash:
         raise
@@ -1023,8 +1023,8 @@ def cmd_restore(args):
 
 
 def cmd_verify(args):
-    """只读体检: 对所有存档的所有快照做结构校验 + 清单比对; 任一份有问题返回 1.
-    --write-manifests 是唯一写操作: 只给"没有清单且结构完好"的旧快照补清单; 清单损坏的报 ✗ 不碰"""
+    """Read-only health check: structural check + manifest comparison of every snapshot of every save; returns 1 when any one has a problem.
+    --write-manifests is its only write: it only backfills manifests for old snapshots that have none and are structurally sound; corrupt ones are reported with ✗ and left alone"""
     only = getattr(args, "save", None)
     write = getattr(args, "write_manifests", False)
     if write and not require_user():
@@ -1056,7 +1056,7 @@ def cmd_verify(args):
 
 
 def cmd_prune(args):
-    """立即执行轮转清理(只读计数为 0 时也返回 0, 不把删除份数当退出码)"""
+    """Run the rotation cleanup immediately (a read-only pass with a count of 0 still returns 0; the number of deletions is not used as the exit code)"""
     if not require_user():
         return 1
     n = sum(prune(d.name) for d in BACKUP_ROOT.glob("*__HonourMode"))
@@ -1066,7 +1066,7 @@ def cmd_prune(args):
 
 
 def cmd_honour(args):
-    """只读: 每一局的荣誉模式状态(存档内标记 + 档案禁用列表)"""
+    """Read-only: Honour Mode state of every run (in-save flags + the profile disable list)"""
     disabled = set(profile_disabled_sessions())
     saves = honour_saves()
     if not saves:

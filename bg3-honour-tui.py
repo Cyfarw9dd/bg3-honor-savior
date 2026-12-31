@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""BG3 荣誉模式存档备份 — TUI
+"""BG3 Honour Mode save backup — TUI
 
-依赖: 仅 Python 标准库 (curses), 复用 bg3-honour-backup.py 的全部逻辑
-按键: ↑/↓ 或 j/k 移动 | Enter 确认/恢复 | b 立即备份 | d 删除选中备份
-      r 刷新 | q 返回/退出
+Dependencies: Python standard library only (curses); reuses all the logic from bg3-honour-backup.py
+Keys: ↑/↓ or j/k move | Enter confirm/restore | b back up now | d delete the selected backup
+      r refresh | q back/quit
 """
 import curses
 import hashlib
@@ -21,15 +21,15 @@ bk = importutil.module_from_spec(_spec)
 _spec.loader.exec_module(bk)
 
 _logs = []
-bk.log = lambda msg: _logs.append(str(msg))  # 收集日志供 TUI 展示
+bk.log = lambda msg: _logs.append(str(msg))  # collect log messages to show in the TUI
 
-# 复用存档解包器
+# Reuse the save unpacker
 _INS = importutil.spec_from_file_location(
     'bki', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'bg3-save-inspect.py'))
 bki = importutil.module_from_spec(_INS)
 _INS.loader.exec_module(bki)
 
-# 已确认的地区译名; 未确认的显示内部名, 不硬猜
+# Confirmed location display names; unconfirmed ones show the internal name, no guessing
 LEVEL_ZH = {
     'WLD_Main_A': '荒野',
     'CTY_Main_A': '下城区',
@@ -42,7 +42,7 @@ def level_zh(level):
     return LEVEL_ZH.get(level, level)
 
 
-# ---------- 存档内容解析(md5 缓存) ----------
+# ---------- Save content parsing (md5 cache) ----------
 
 import io
 import json
@@ -50,11 +50,11 @@ import struct as _struct
 from datetime import timedelta
 from compression import zstd as _zstd
 
-_info_cache = {}  # md5 -> (角色名, 地点)
+_info_cache = {}  # md5 -> (character name, location)
 
 
 def _peek(data):
-    """解析 .lsv 字节: 只解压 meta.lsf + SaveInfo.json"""
+    """Parse .lsv bytes: unpack only meta.lsf + SaveInfo.json"""
     out = {}
     try:
         flist_off, = _struct.unpack_from('<Q', data, 8)
@@ -101,7 +101,7 @@ _gr_cached, _gr_when = False, 0.0
 
 
 def analyze(lsv):
-    """返回 (md5, (角色, 地点), mtime); 文件未变时直接命中缓存, 不再读盘"""
+    """Return (md5, (character, location), mtime); a direct cache hit when the file is unchanged, no disk read"""
     st = lsv.stat()
     key = (st.st_mtime_ns, st.st_size)
     hit = _analyze_cache.get(lsv)
@@ -117,7 +117,7 @@ def analyze(lsv):
 
 
 def game_running_cached():
-    """pgrep 结果 2 秒缓存, 避免每帧 fork"""
+    """pgrep result cached for 2 seconds, avoiding a fork every frame"""
     global _gr_cached, _gr_when
     now = _time.time()
     if now - _gr_when > 2.0:
@@ -139,7 +139,7 @@ def live_info():
 
 
 def fmt_when(ts):
-    """可读时间戳: 今天/昨天/前天 HH:MM[:SS], 更早 MM月DD日"""
+    """Readable timestamp: 今天/昨天/前天 HH:MM[:SS], older ones MM月DD日"""
     t = datetime.fromtimestamp(ts)
     now = datetime.now()
     d = (now.date() - t.date()).days
@@ -154,11 +154,11 @@ def fmt_when(ts):
     return f'{t:%Y年%m月%d日}'
 
 
-# ---------- 数据 ----------
+# ---------- Data ----------
 
 def load_state():
-    """返回 (saves, rows, live_md5)
-    rows: [(save_name, snap_path)] 按时间升序"""
+    """Return (saves, rows, live_md5)
+    rows: [(save_name, snap_path)] in ascending time order"""
     saves = bk.honour_saves()
     live_md5 = {}
     for s in saves:
@@ -183,7 +183,7 @@ def fmt_stamp(name):
         return name
 
 
-# ---------- 绘制 ----------
+# ---------- Drawing ----------
 
 def setup(scr):
     curses.curs_set(0)
@@ -192,14 +192,14 @@ def setup(scr):
     if curses.has_colors():
         curses.start_color()
         try:
-            curses.use_default_colors()  # 允许 -1 作背景色
+            curses.use_default_colors()  # allow -1 as the background color
         except curses.error:
             pass
-        curses.init_pair(1, curses.COLOR_CYAN, -1)    # 标题
-        curses.init_pair(2, curses.COLOR_YELLOW, -1)  # 高亮/选中
-        curses.init_pair(3, curses.COLOR_GREEN, -1)   # 成功
-        curses.init_pair(4, curses.COLOR_RED, -1)     # 警告
-        curses.init_pair(5, curses.COLOR_BLACK, curses.COLOR_YELLOW)  # 选中反色
+        curses.init_pair(1, curses.COLOR_CYAN, -1)    # title
+        curses.init_pair(2, curses.COLOR_YELLOW, -1)  # highlight/selected
+        curses.init_pair(3, curses.COLOR_GREEN, -1)   # success
+        curses.init_pair(4, curses.COLOR_RED, -1)     # warning
+        curses.init_pair(5, curses.COLOR_BLACK, curses.COLOR_YELLOW)  # selected, inverted
 
 
 def draw_header(scr, live, nrows):
@@ -233,7 +233,7 @@ def draw_header(scr, live, nrows):
 
 
 def show_logs(scr, title):
-    """阻塞展示 _logs 结果, 按任意键继续"""
+    """Block while displaying the _logs result; any key continues"""
     scr.erase()
     h, w = scr.getmaxyx()
     scr.addstr(0, 0, title[:w-1], curses.color_pair(1) | curses.A_BOLD)
@@ -250,7 +250,7 @@ def show_logs(scr, title):
 
 
 def confirm(scr, text):
-    """居中确认框, 返回 True/False"""
+    """Centered confirmation box, returns True/False"""
     h, w = scr.getmaxyx()
     lines = text.split('\n')
     bh, bw = len(lines) + 4, max(len(x) for x in lines) + 8
@@ -272,7 +272,7 @@ def busy(scr, text):
     scr.refresh()
 
 
-# ---------- 视图 ----------
+# ---------- Views ----------
 
 MENU = ['查看 / 恢复备份', '立即备份', '刷新状态', '退出']
 
@@ -304,7 +304,7 @@ def main_view(scr):
                 list_view(scr)
             elif sel == 1:
                 do_backup(scr)
-            # sel==2 刷新: 循环开头自动重载
+            # sel==2 refresh: the top of the loop reloads automatically
             elif sel == 3:
                 return
         elif key == curses.KEY_RESIZE:
@@ -319,11 +319,11 @@ def list_view(scr):
         scr.erase()
         top = draw_header(scr, live, rows)
         h, w = scr.getmaxyx()
-        view = h - top - 2  # 可见行数
+        view = h - top - 2  # visible rows
         if not rows:
             scr.addstr(top, 0, '(没有备份)', curses.color_pair(4))
         off = max(0, min(sel - view // 2, len(rows) - view)) if rows else 0
-        # 单趟扫描: 每行的数据只算一次(analyze 有文件级缓存)
+        # Single pass: each row's data is computed once (analyze has a per-file cache)
         live_md5 = live['md5'] if live else None
         rowdata, last_match = [], -1
         for i, (name, snap) in enumerate(rows):
@@ -397,7 +397,7 @@ def do_restore(scr, row):
     show_logs(scr, '恢复结果')
 
 
-# ---------- 入口 ----------
+# ---------- Entry point ----------
 
 def main():
     locale.setlocale(locale.LC_ALL, '')

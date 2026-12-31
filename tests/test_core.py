@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""核心的安全不变量测试(标准库 unittest, 临时目录里跑, 不碰真实存档与备份区).
+"""Safety-invariant tests for the core (standard-library unittest, run in temp directories, never touching real saves or the backup area).
 
-运行: python3 -m unittest tests/test_core.py -v
-覆盖: 快照校验与丢弃、恢复(正常/团灭重建/拒绝坏备份)、三个断点的崩溃注入与日志恢复、
-复核失败自动回滚、恢复锁、守护尊重锁、_replaced 上限与残留清理、LSPK 结构校验、verify 命令。
+Run: python3 -m unittest tests/test_core.py -v
+Coverage: snapshot validation and discard, restores (normal / rebuild after a party wipe / rejecting a bad backup), crash injection at three points with journal recovery,
+automatic rollback when the post-check fails, the restore lock, the daemon respecting the lock, the _replaced cap and stale cleanup, the LSPK structural check, the verify command.
 """
 import importlib.util
 import json
@@ -34,14 +34,14 @@ def _load(name, path):
 
 
 class _FakeDT(datetime):
-    """让每次 now() 前进一秒: 快照时间戳不会撞同一秒"""
+    """Advance now() by one second per call: snapshot timestamps never collide within the same second"""
 
     _n = 0
 
     @classmethod
     def now(cls, tz=None):
         _FakeDT._n += 1
-        return datetime(2026, 1, 1) + timedelta(seconds=_FakeDT._n)  # 按秒累加, 不受 59 秒上限影响
+        return datetime(2026, 1, 1) + timedelta(seconds=_FakeDT._n)  # accumulates by seconds, unaffected by the 59-second cap
 
 
 class CoreCase(unittest.TestCase):
@@ -54,7 +54,7 @@ class CoreCase(unittest.TestCase):
         self.B = self.root / "backups"
         bk = self.bk
         bk.SAVES_DIR, bk.BACKUP_ROOT, bk.STABLE_SECONDS = self.saves, self.B, 0.02
-        bk._VERIFY_LSV = lambda p: None  # 测试里没有真实 LSPK 包, 结构校验旁路
+        bk._VERIFY_LSV = lambda p: None  # no real LSPK package in the tests, the structural check is bypassed
         bk.game_running = lambda: False
         self.logs, self.notes = [], []
         bk.log = self.logs.append
@@ -63,7 +63,7 @@ class CoreCase(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.root, ignore_errors=True)
 
-    # 工具
+    # helpers
     def live(self, body, webp=b"W"):
         d = self.saves / SAVE
         d.mkdir(exist_ok=True)
@@ -85,7 +85,7 @@ class CoreCase(unittest.TestCase):
     def ns(self, num=1, **kw):
         return Namespace(id=None, num=num, dry_run=False, save=SAVE, **kw)
 
-    # 快照
+    # snapshots
     def test_snapshot_has_manifest_and_discards_bad_copies(self):
         bk, d = self.bk, self.live(b"AAA")
         snap = bk.snapshot(d, "t")
@@ -116,14 +116,14 @@ class CoreCase(unittest.TestCase):
     def test_snapshot_refuses_root(self):
         bk, d = self.bk, self.live(b"AAA")
         real = os.geteuid
-        os.geteuid = lambda: 0  # bk.os 就是全局 os 模块, 测试结束必须还原
+        os.geteuid = lambda: 0  # bk.os is the global os module itself; it must be restored when the test ends
         try:
             self.assertIsNone(bk.snapshot(d, "t"))
             self.assertEqual(bk.cmd_restore(self.ns()), 1)
         finally:
             os.geteuid = real
 
-    # 恢复
+    # restore
     def test_restore_normal_archives_live_into_replaced(self):
         bk, d = self.bk, self.live(b"AAA")
         bk.snapshot(d, "t")
@@ -180,7 +180,7 @@ class CoreCase(unittest.TestCase):
                 bk.cmd_restore(self.ns(1))
         finally:
             bk.exchange_dirs = ex
-        (self.B / "_restore.lock").write_text(json.dumps({"save": SAVE, "pid": 999999}))  # 崩溃后留下的死锁
+        (self.B / "_restore.lock").write_text(json.dumps({"save": SAVE, "pid": 999999}))  # dead lock left behind by the crash
         notes = bk.recover_journal()
         self.assertEqual(self.live_body(), b"AAA", point)
         self.assertEqual(self.bodies("_replaced"), [b"LIVE-" + point.encode()], point)
@@ -233,7 +233,7 @@ class CoreCase(unittest.TestCase):
         self.assertEqual(self.live_body(), b"LIVE")
         self.assertTrue(any("之前中断" in n for n in notes))
 
-    # 守护
+    # daemon
     def test_watch_respects_restore_lock(self):
         bk, d = self.bk, self.live(b"AAA")
         bk.snapshot(d, "t")
@@ -264,7 +264,7 @@ class CoreCase(unittest.TestCase):
 
     def test_concurrent_snapshot_same_second_lands_exactly_one(self):
         bk, d = self.bk, self.live(b"AAA")
-        class Frozen(datetime):  # 两个调用落在同一秒
+        class Frozen(datetime):  # both calls land in the same second
             @classmethod
             def now(cls, tz=None):
                 return datetime(2026, 1, 1, 0, 0, 0)
@@ -428,7 +428,7 @@ class CoreCase(unittest.TestCase):
             bk.cmd_restore(self.ns(1))
         for f in d.iterdir():
             f.unlink()
-        (d / "HonourMode.lsv").write_bytes(b"GAME-NEW")  # 崩溃后游戏往现场写了新东西
+        (d / "HonourMode.lsv").write_bytes(b"GAME-NEW")  # after the crash the game wrote something new into the live save
         notes = bk.recover_journal()
         self.assertEqual(self.live_body(), b"LIVE")
         aside = list((self.B / "_replaced").glob("*/*-prerollback"))
@@ -441,7 +441,7 @@ class CoreCase(unittest.TestCase):
         bk.snapshot(d, "t")
         self.live(b"LIVE")
         calls, orig = [0], bk.verify_tree
-        def vt(root, manifest):  # 第 3 次起全部"不一致": 复核失败且连旧档也认不出来
+        def vt(root, manifest):  # from the 3rd call on, always "inconsistent": the post-check fails and even the old copy is unrecognizable
             calls[0] += 1
             return "注入不一致" if calls[0] >= 3 else orig(root, manifest)
         bk.verify_tree = vt
@@ -491,9 +491,9 @@ class CoreCase(unittest.TestCase):
     def test_watch_notifies_once_when_profile_lists_run(self):
         bk, d = self.bk, self.live(b"AAA")
         bk.snapshot(d, "t")
-        state = {"list": [SAVE.split("__")[0]]}  # 档案按 session GUID 列, 即文件夹名双下划线前的那段
+        state = {"list": [SAVE.split("__")[0]]}  # the profile lists session GUIDs, i.e. the part of the folder name before the double underscore
         bk.profile_disabled_sessions = lambda: list(state["list"])
-        bk.PROFILE8 = self.root / "profile8.lsf"  # 守护按档案 mtime 变化才重读: 改列表时重写临时档案
+        bk.PROFILE8 = self.root / "profile8.lsf"  # the daemon rereads only when the profile mtime changes: rewrite the temp profile when the list changes
         def set_profile(items):
             state["list"] = items
             bk.PROFILE8.write_bytes(b"changed" + str(time.time_ns()).encode())
@@ -523,7 +523,7 @@ class CoreCase(unittest.TestCase):
             self.assertEqual(bk.cmd_honour(Namespace(save=None)), 0)
         self.assertIn("翠丝卡娅" in buf.getvalue() or "未找到" in buf.getvalue() or "荣誉模式" in buf.getvalue(), [True])
 
-    # 维护
+    # maintenance
     def test_prune_replaced_and_stale_tmp(self):
         bk = self.bk
         rep = self.B / "_replaced"
@@ -554,7 +554,7 @@ class CoreCase(unittest.TestCase):
 
 
 class LsvStructureCase(unittest.TestCase):
-    """对真实 LSPK 结构的校验器: 用真实快照(只读)验通过, 用篡改样本验拒绝"""
+    """Validator against the real LSPK structure: real snapshots (read-only) must pass, tampered samples must be rejected"""
 
     def setUp(self):
         self.bki = _load("bki_core", INSPECTOR)
@@ -581,11 +581,11 @@ if __name__ == "__main__":
 
 
 class LsfCase(unittest.TestCase):
-    """LSF v7 只读解码器: 用本机真实文件核对(只读); 没有真实文件就跳过"""
+    """LSF v7 read-only decoder: verified against real local files (read-only); skipped when there are no real files"""
 
     def setUp(self):
         self.bki = _load("bki_lsf", INSPECTOR)
-        pub = _load("bk_lsf", CORE).SAVES_DIR.parent.parent  # 跟着核心的库发现走, 游戏装在别的库也能测到
+        pub = _load("bk_lsf", CORE).SAVES_DIR.parent.parent  # follows the core's library discovery, so a game installed in another library is also covered
         self.profile = pub / "profile8.lsf"
         self.lives = sorted((pub / "Savegames/Story").glob("*__HonourMode/HonourMode.lsv"))
         if not self.profile.exists() or not self.lives:
@@ -617,7 +617,7 @@ class LsfCase(unittest.TestCase):
 
 
 class SavesDirCase(unittest.TestCase):
-    """存档目录解析: BG3_SAVES_DIR > libraryfolders.vdf 里装着 1086940 的库 > 默认库"""
+    """Saves-directory resolution: BG3_SAVES_DIR > the library in libraryfolders.vdf holding 1086940 > the default library"""
 
     VDF = ('"libraryfolders"\n{\n\t"0"\n\t{\n\t\t"path"\t\t"/home/a/.local/share/Steam"\n\t\t"apps"\n\t\t{\n\t\t\t"570"\t\t"1"\n\t\t}\n\t}\n'
            '\t"1"\n\t{\n\t\t"path"\t\t"/games/SteamLibrary"\n\t\t"apps"\n\t\t{\n\t\t\t"1086940"\t\t"128892234567"\n\t\t}\n\t}\n}\n')
@@ -629,7 +629,7 @@ class SavesDirCase(unittest.TestCase):
         self.home = Path(tempfile.mkdtemp(prefix="bk-paths-"))
         (self.home / ".local/share/Steam/steamapps").mkdir(parents=True)
         self.vdf = self.home / ".local/share/Steam/steamapps/libraryfolders.vdf"
-        os.environ.pop("BG3_SAVES_DIR", None)  # 真实环境里若设了变量会串进用例
+        os.environ.pop("BG3_SAVES_DIR", None)  # if the variable is set in the real environment it would leak into the cases
 
     def tearDown(self):
         shutil.rmtree(self.home, ignore_errors=True)
@@ -646,8 +646,8 @@ class SavesDirCase(unittest.TestCase):
 
     def test_falls_back_to_default_library(self):
         default = self.home / ".local/share/Steam" / self.REL
-        self.assertEqual(self.bk._saves_dir(vdf=self.vdf, home=self.home), default)  # 清单不存在
+        self.assertEqual(self.bk._saves_dir(vdf=self.vdf, home=self.home), default)  # the listing does not exist
         self.vdf.write_text(self.VDF.replace("1086940", "440"))
-        self.assertEqual(self.bk._saves_dir(vdf=self.vdf, home=self.home), default)  # 清单里没有这个游戏
+        self.assertEqual(self.bk._saves_dir(vdf=self.vdf, home=self.home), default)  # the game is not in the listing
         self.vdf.write_text('"libraryfolders"\n{\n\t"0"\n\t{\n\t\t"path"\t\t"/games/SteamLibrary"\n\t\t"apps"\n\t\t{\n\t\t\t"1086940"\t\t"1"\n\t\t}\n\t}\n}\n')
-        self.assertEqual(self.bk._saves_dir(vdf=self.vdf, home=self.home), Path("/games/SteamLibrary") / self.REL)  # 单库、后面没有下一个 "path" 时要匹配到结尾
+        self.assertEqual(self.bk._saves_dir(vdf=self.vdf, home=self.home), Path("/games/SteamLibrary") / self.REL)  # single library, and when no next "path" follows the match must run to the end

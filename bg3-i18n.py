@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""界面与通知的语言选择(标准库, 零依赖).
+"""Language selection for the UI and notifications (standard library, zero dependencies).
 
-源字符串在代码里保持中文; 非中文 locale 下 tr() 按字典换成英文. 语言由 BG3_LANG(zh|en, 显式覆盖)
-决定, 否则看 LC_ALL / LC_MESSAGES / LANG, 再不行看系统 locale: 以 zh 开头 → 中文, 其它 → 英文.
-只用于用户看得到的文字(界面、对话框、系统通知); 日志与 CLI 输出不翻."""
+Source strings stay Chinese in the code; under a non-Chinese locale tr() swaps them for English via a dict. Language is decided by BG3_LANG (zh|en, explicit override),
+otherwise by LC_ALL / LC_MESSAGES / LANG, and as a last resort the system locale: starting with zh → Chinese, anything else → English.
+Used only for text the user can see (UI, dialogs, system notifications); log messages and CLI output are not translated."""
 import locale
 import os
 
@@ -11,7 +11,7 @@ _lang = None
 
 
 def language() -> str:
-    """当前语言: "zh" 或 "en"(首次调用时决定并缓存)"""
+    """Current language: "zh" or "en" (decided on first call and cached)"""
     global _lang
     if _lang is None:
         _lang = detect()
@@ -19,7 +19,7 @@ def language() -> str:
 
 
 def set_language(lang):
-    """强制语言(测试用; None 重新探测)"""
+    """Force the language (for tests; None re-detects)"""
     global _lang
     _lang = lang
 
@@ -42,7 +42,7 @@ def detect() -> str:
 
 
 def tr(text: str, *args, **kwargs) -> str:
-    """按当前语言输出: 中文 locale 原样, 其它语言查 EN 字典; 带 参数时做 str.format"""
+    """Output in the current language: as-is under a Chinese locale, other languages look up the EN dict; with args, applies str.format"""
     s = EN.get(text, text) if language() == "en" else text
     try:
         return s.format(*args, **kwargs) if (args or kwargs) else s
@@ -50,5 +50,5 @@ def tr(text: str, *args, **kwargs) -> str:
         return s
 
 
-# 中文源字符串 → 英文. 键必须与代码里的字符串一字不差(含 {0} 占位).
+# Chinese source string → English. Keys must match the strings in the code exactly (including {0} placeholders).
 EN = {}
